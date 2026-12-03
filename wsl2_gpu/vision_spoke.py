@@ -174,22 +174,31 @@ class VisionSpoke:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         logger.info(f"Vision Spoke using device: {self.device}")
 
-        # Load Primary Human Tracker (YOLO11s-Pose)
-        logger.info("Loading YOLO11s-Pose primary human tracker model...")
-        pose_path = "./data/models/yolo11s-pose.pt"
+        # Load Primary Human Tracker (respects SPATIAL_TRACKER_MODEL env var, defaults to yolo11s-pose)
+        configured_pose = os.getenv("SPATIAL_TRACKER_MODEL", "yolo11s-pose").strip() or "yolo11s-pose"
+        pose_filename = configured_pose if configured_pose.endswith(".pt") else f"{configured_pose}.pt"
+        logger.info(f"Loading primary human tracker model ({pose_filename})...")
+        pose_path = os.path.join("./data/models", pose_filename)
         try:
             from ultralytics import YOLO
             os.makedirs("./data/models", exist_ok=True)
             if os.path.exists(pose_path):
                 self.yolo_pose_model = YOLO(pose_path)
-            elif os.path.exists("yolo11s-pose.pt"):
-                self.yolo_pose_model = YOLO("yolo11s-pose.pt")
+            elif os.path.exists(pose_filename):
+                self.yolo_pose_model = YOLO(pose_filename)
+            elif os.path.exists("./data/models/yolo11s-pose.pt"):
+                self.yolo_pose_model = YOLO("./data/models/yolo11s-pose.pt")
             else:
-                self.yolo_pose_model = YOLO("yolo11s-pose")
-            logger.info("YOLO11s-Pose model loaded successfully.")
+                self.yolo_pose_model = YOLO(configured_pose)
+            logger.info(f"Primary tracker model ({pose_filename}) loaded successfully.")
         except Exception as e:
-            logger.error(f"Failed to load YOLO11s-Pose model: {e}")
-            self.yolo_pose_model = "mock"
+            logger.warning(f"Failed to load {pose_filename} ({e}); falling back to yolo11s-pose...")
+            try:
+                from ultralytics import YOLO
+                self.yolo_pose_model = YOLO("yolo11s-pose.pt")
+            except Exception as e2:
+                logger.error(f"Failed to load YOLO11s-Pose model: {e2}")
+                self.yolo_pose_model = "mock"
 
         # Load Object Detector for Non-Human Items (YOLO11s / YOLOv8s)
         logger.info("Loading YOLO object detector model...")
@@ -252,29 +261,66 @@ class VisionSpoke:
             logger.warning(f"ffprobe failed: {e}. Using defaults.")
             return 300.0, 30.0, 1920, 1080
 
-    def detect_scene_changes(self, source_path: str, duration: float, fps: float) -> List[SceneChange]:
-        """Detects hard cuts and scene transitions using 2D Spatial Block Color + Edge Differencing on GPU.
-
-        Dividing frames into a 3x3 grid (9 spatial blocks) with multi-channel color
-        histograms and spatial edge gradients requires multi-block structural discontinuity
-        (>= 5/9 blocks), effectively ignoring uniform stage lighting washes while accurately
-        catching true camera angle switches and cuts.
-        """
+    @staticmethod
+    def _compute_3x3_block_descriptors(frame_tensor: "torch.Tensor"):
+        """Vectorized GPU computation of 3x3 block color histograms (16 bins/ch) + edge energy."""
         import torch
-        import numpy as np
+        # frame_tensor: [1, 3, H, W] float32 in [0, 1], H=180, W=320
+        _, _, h, w = frame_tensor.shape
+        bh, bw = h // 3, w // 3
+        trimmed = frame_tensor[:, :, : bh * 3, : bw * 3]
+        # Reshape into 9 spatial blocks: [9, 3, bh, bw]
+        blocks = trimmed.squeeze(0).unfold(1, bh, bh).unfold(2, bw, bw)
+        blocks = blocks.permute(1, 2, 0, 3, 4).reshape(9, 3, bh, bw)
+
+        # Quantize pixel values to 16 bins [0..15] across all 9x3 channels via scatter_add
+        bins = torch.clamp((blocks * 15.999).long(), 0, 15).reshape(9, 3, -1)
+        hist = torch.zeros((9, 3, 16), device=frame_tensor.device, dtype=torch.float32)
+        hist.scatter_add_(2, bins, torch.ones_like(bins, dtype=torch.float32))
+        c_hists = hist.reshape(9, 48)
+        c_hists = c_hists / (c_hists.sum(dim=1, keepdim=True) + 1e-8)
+
+        dx = torch.abs(blocks[:, :, :, 1:] - blocks[:, :, :, :-1]).mean(dim=(1, 2, 3))
+        dy = torch.abs(blocks[:, :, 1:, :] - blocks[:, :, :-1, :]).mean(dim=(1, 2, 3))
+        edge_energies = dx + dy
+        return c_hists, edge_energies
+
+    def _eval_scene_transition(self, prev_desc, curr_desc, frame_idx: int, sample_fps: float, fps: float) -> Optional[SceneChange]:
+        """Evaluates 3x3 block chi-squared + edge discontinuity between adjacent GPU descriptors."""
+        import torch
+        prev_c, prev_e = prev_desc
+        curr_c, curr_e = curr_desc
+        c_diff = 0.5 * torch.sum((curr_c - prev_c) ** 2 / (curr_c + prev_c + 1e-8), dim=1)
+        e_diff = torch.abs(curr_e - prev_e) / (torch.maximum(curr_e, prev_e) + 1e-4)
+        d_vec = 0.60 * c_diff + 0.40 * e_diff
+
+        discontinuous_blocks = int((d_vec >= 0.28).sum().item())
+        mean_diff = float(d_vec.mean().item())
+        diff_variance = float(d_vec.var(unbiased=False).item())
+        is_uniform_lighting_wash = (diff_variance < 0.003 and discontinuous_blocks < 7 and mean_diff < 0.45)
+
+        if (discontinuous_blocks >= 5 and mean_diff >= 0.30 and not is_uniform_lighting_wash) or mean_diff >= 0.60:
+            timestamp = frame_idx / sample_fps
+            src_frame = int(timestamp * fps)
+            change_type = "hard_cut" if (discontinuous_blocks >= 6 and mean_diff > 0.48) else "dissolve"
+            return SceneChange(
+                timestamp=timestamp,
+                confidence=min(1.0, mean_diff),
+                frame_idx=src_frame,
+                change_type=change_type
+            )
+        return None
+
+    def detect_scene_changes(self, source_path: str, duration: float, fps: float) -> List[SceneChange]:
+        """Detects hard cuts and scene transitions using vectorized 2D Spatial Block Color + Edge Differencing on GPU."""
+        import torch
 
         scene_changes = []
-        logger.info("Running 2D Spatial Block HSV + Edge scene-change detection...")
+        logger.info("Running vectorized 2D Spatial Block HSV + Edge scene-change detection...")
         t0 = time.perf_counter()
 
         try:
-            # Extract frames at 2fps for scene change detection
             sample_fps = 2.0
-            total_frames = int(duration * sample_fps)
-            # Limit to prevent OOM on very long videos
-            total_frames = min(total_frames, 2000)
-
-            # Use ffmpeg to extract frames as raw RGB pipe
             extract_cmd = [
                 "ffmpeg", "-y",
                 "-i", source_path,
@@ -287,7 +333,7 @@ class VisionSpoke:
                 extract_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                bufsize=320 * 180 * 3 * 4  # Buffer 4 frames
+                bufsize=320 * 180 * 3 * 4
             )
 
             frame_size = 320 * 180 * 3
@@ -299,68 +345,16 @@ class VisionSpoke:
                 if len(raw) < frame_size:
                     break
 
-                # Convert to torch tensor on GPU: (H, W, C) -> (1, C, H, W) float [0,1]
                 frame_tensor = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(1, 180, 320, 3)
                 frame_tensor = frame_tensor.permute(0, 3, 1, 2).float().to(self.device) / 255.0
-
-                # 1. Decompose frame into 3x3 grid (9 spatial blocks: 60x106 each)
-                h_splits = torch.tensor_split(frame_tensor, 3, dim=2)
-                block_descriptors = []
-
-                for h_chunk in h_splits:
-                    w_splits = torch.tensor_split(h_chunk, 3, dim=3)
-                    for b in w_splits:
-                        # 3-channel color histogram (16 bins per channel)
-                        r_hist = torch.histc(b[:, 0], bins=16, min=0.0, max=1.0)
-                        g_hist = torch.histc(b[:, 1], bins=16, min=0.0, max=1.0)
-                        b_hist = torch.histc(b[:, 2], bins=16, min=0.0, max=1.0)
-                        c_hist = torch.cat([r_hist, g_hist, b_hist])
-                        c_hist = c_hist / (c_hist.sum() + 1e-8)
-
-                        # Spatial high-frequency edge energy
-                        dx = torch.abs(b[:, :, :, 1:] - b[:, :, :, :-1])
-                        dy = torch.abs(b[:, :, 1:, :] - b[:, :, :-1, :])
-                        edge_energy = float((dx.mean() + dy.mean()).item())
-
-                        block_descriptors.append((c_hist, edge_energy))
+                curr_desc = self._compute_3x3_block_descriptors(frame_tensor)
 
                 if prev_descriptors is not None:
-                    block_diffs = []
-                    for i in range(9):
-                        prev_c, prev_e = prev_descriptors[i]
-                        curr_c, curr_e = block_descriptors[i]
+                    sc = self._eval_scene_transition(prev_descriptors, curr_desc, frame_idx, sample_fps, fps)
+                    if sc is not None:
+                        scene_changes.append(sc)
 
-                        # Chi-squared color distance
-                        c_diff = 0.5 * torch.sum((curr_c - prev_c) ** 2 / (curr_c + prev_c + 1e-8)).item()
-                        # Relative edge structural change
-                        e_diff = abs(curr_e - prev_e) / (max(curr_e, prev_e) + 1e-4)
-
-                        # Combined block discontinuity metric
-                        d_i = 0.60 * c_diff + 0.40 * e_diff
-                        block_diffs.append(d_i)
-
-                    # Discontinuous block count (structural change across independent spatial zones)
-                    discontinuous_blocks = sum(1 for d in block_diffs if d >= 0.28)
-                    mean_diff = sum(block_diffs) / 9.0
-
-                    # Uniform wash detection (ambient stage lighting changes uniformly shift all blocks)
-                    diff_variance = float(np.var(block_diffs)) if len(block_diffs) > 1 else 0.0
-                    is_uniform_lighting_wash = (diff_variance < 0.003 and discontinuous_blocks < 7 and mean_diff < 0.45)
-
-                    # A true camera cut causes sharp structural discontinuity across >= 5 blocks
-                    # without being an ambient uniform light wash
-                    if (discontinuous_blocks >= 5 and mean_diff >= 0.30 and not is_uniform_lighting_wash) or mean_diff >= 0.60:
-                        timestamp = frame_idx / sample_fps
-                        src_frame = int(timestamp * fps)
-                        change_type = "hard_cut" if (discontinuous_blocks >= 6 and mean_diff > 0.48) else "dissolve"
-                        scene_changes.append(SceneChange(
-                            timestamp=timestamp,
-                            confidence=min(1.0, mean_diff),
-                            frame_idx=src_frame,
-                            change_type=change_type
-                        ))
-
-                prev_descriptors = block_descriptors
+                prev_descriptors = curr_desc
                 frame_idx += 1
 
             proc.wait()
@@ -372,7 +366,241 @@ class VisionSpoke:
         logger.info(f"Scene detection complete in {elapsed:.2f}s. Found {len(scene_changes)} scene changes.")
         return scene_changes
 
-    def detect_spatial_events(self, source_path: str, duration: float, fps: float) -> List[SpatialEvent]:
+    def _process_yolo_frame(
+        self,
+        frame_np,
+        timestamp: float,
+        fps: float,
+        frame_w: int,
+        frame_h: int,
+        frame_idx: int,
+        is_stage_perf: bool,
+        spatial_events: List[SpatialEvent],
+    ) -> None:
+        """Runs Tier 1 Pose + Tier 2 Object + Tier 3 Saliency on a single decoded frame."""
+        import torch
+        import kornia
+
+        detected = False
+        frame_events: List[SpatialEvent] = []
+
+        if getattr(self, 'yolo_pose_model', "mock") != "mock":
+            try:
+                try:
+                    pose_results = self.yolo_pose_model.track(
+                        frame_np, persist=True, tracker="bytetrack.yaml",
+                        classes=[0], verbose=False, conf=0.3
+                    )
+                except Exception:
+                    pose_results = self.yolo_pose_model(
+                        frame_np, classes=[0], verbose=False, conf=0.3
+                    )
+
+                if pose_results and len(pose_results) > 0 and pose_results[0].boxes is not None and len(pose_results[0].boxes) > 0:
+                    boxes = pose_results[0].boxes.xywhn.cpu().numpy()
+                    confs = pose_results[0].boxes.conf.cpu().numpy()
+                    track_ids = (
+                        pose_results[0].boxes.id.int().cpu().tolist()
+                        if pose_results[0].boxes.id is not None
+                        else list(range(len(boxes)))
+                    )
+                    kps = pose_results[0].keypoints.data if pose_results[0].keypoints is not None else None
+
+                    for i in range(len(boxes)):
+                        bbox = tuple(float(v) for v in boxes[i])
+                        keypoints = []
+                        if kps is not None and i < len(kps):
+                            keypoints_raw = kps[i].cpu().numpy()
+                            keypoints = [
+                                (float(kp[0] / frame_w), float(kp[1] / frame_h), float(kp[2]))
+                                for kp in keypoints_raw
+                            ]
+                        gesture = self._classify_gesture(keypoints)
+                        tid = track_ids[i] if i < len(track_ids) else i
+                        ev = SpatialEvent(
+                            timestamp=timestamp,
+                            frame_idx=int(timestamp * fps),
+                            track_id=int(tid),
+                            label="person",
+                            bbox=bbox,
+                            confidence=float(confs[i]),
+                            keypoints=keypoints,
+                            action_label=gesture
+                        )
+                        frame_events.append(ev)
+                        spatial_events.append(ev)
+                    detected = True
+            except Exception as e:
+                logger.warning(f"Pose tracking error at frame {frame_idx}: {e}")
+
+        if getattr(self, 'yoloe_model', None) is not None:
+            try:
+                try:
+                    obj_results = self.yoloe_model.track(
+                        frame_np, persist=True, tracker="bytetrack.yaml",
+                        verbose=False, conf=0.25
+                    )
+                except Exception:
+                    obj_results = self.yoloe_model(frame_np, verbose=False, conf=0.25)
+
+                if obj_results and len(obj_results) > 0 and obj_results[0].boxes is not None and len(obj_results[0].boxes) > 0:
+                    obj_boxes = obj_results[0].boxes.xywhn.cpu().numpy()
+                    obj_classes = obj_results[0].boxes.cls.cpu().numpy()
+                    obj_confs = obj_results[0].boxes.conf.cpu().numpy()
+                    obj_names = obj_results[0].names
+                    obj_track_ids = (
+                        obj_results[0].boxes.id.int().cpu().tolist()
+                        if obj_results[0].boxes.id is not None
+                        else None
+                    )
+
+                    for j in range(len(obj_boxes)):
+                        cls_id = int(obj_classes[j])
+                        label = obj_names[cls_id] if obj_names else "object"
+                        if getattr(self, 'yolo_pose_model', "mock") != "mock" and label.lower() in ("person", "human"):
+                            continue
+                        bbox = tuple(float(v) for v in obj_boxes[j])
+                        tid = (100 + obj_track_ids[j]) if obj_track_ids and j < len(obj_track_ids) else (100 + j)
+                        ev = SpatialEvent(
+                            timestamp=timestamp,
+                            frame_idx=int(timestamp * fps),
+                            track_id=int(tid),
+                            label=label,
+                            bbox=bbox,
+                            confidence=float(obj_confs[j]),
+                            keypoints=[]
+                        )
+                        frame_events.append(ev)
+                        spatial_events.append(ev)
+                        detected = True
+            except Exception as e:
+                logger.warning(f"Object detection error at frame {frame_idx}: {e}")
+
+        if frame_events:
+            associate_hand_object_proximity(frame_events)
+
+        if not is_stage_perf:
+            for p_ev in [e for e in frame_events if e.label == "person"]:
+                existing_objs = [e for e in frame_events if e.label != "person"]
+                synth_roi = generate_synthetic_demonstration_roi(p_ev, existing_objs)
+                if synth_roi is not None:
+                    frame_events.append(synth_roi)
+                    spatial_events.append(synth_roi)
+                    detected = True
+
+        if not detected:
+            frame_tensor = torch.from_numpy(frame_np.copy()).unsqueeze(0).permute(0, 3, 1, 2).float().to(self.device) / 255.0
+            _ = kornia.color.rgb_to_grayscale(frame_tensor)
+            spatial_events.append(SpatialEvent(
+                timestamp=timestamp,
+                frame_idx=int(timestamp * fps),
+                track_id=0,
+                label="saliency",
+                bbox=(0.5, 0.5, 1.0, 1.0),
+                confidence=0.1
+            ))
+
+    def analyze_video_single_pass(
+        self,
+        source_path: str,
+        duration: float,
+        fps: float,
+        content_profile: Optional[str] = None,
+    ) -> Tuple[List[SceneChange], List[SpatialEvent]]:
+        """Single-pass FFmpeg decode at 960x540 feeding both GPU 3x3 scene detection and YOLO tracking."""
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+
+        if getattr(self, 'yolo_pose_model', None) is None and getattr(self, 'yoloe_model', None) is None:
+            self._load_models()
+
+        both_unavailable = (getattr(self, 'yoloe_model', None) is None) and (getattr(self, 'yolo_pose_model', "mock") == "mock")
+        if both_unavailable:
+            return self.detect_scene_changes(source_path, duration, fps), self.detect_spatial_events(
+                source_path, duration, fps, content_profile=content_profile
+            )
+
+        scene_changes: List[SceneChange] = []
+        spatial_events: List[SpatialEvent] = []
+        effective_interval = 1.0 if duration > 3600.0 else POSE_SAMPLE_INTERVAL
+        sample_fps = 1.0 / effective_interval
+        frame_w, frame_h = 960, 540
+        frame_size = frame_w * frame_h * 3
+        resolved_profile = (content_profile or os.getenv("AETHER_CONTENT_PROFILE", "")).upper()
+        is_stage_perf = "STAGE_PERFORMANCE" in resolved_profile
+
+        logger.info(
+            f"Running single-pass Vision analysis ({sample_fps:.2f} fps, {frame_w}x{frame_h}, "
+            f"stage_perf={is_stage_perf})..."
+        )
+        t0 = time.perf_counter()
+
+        try:
+            extract_cmd = [
+                "ffmpeg", "-y",
+                "-i", source_path,
+                "-vf", f"fps={sample_fps},scale={frame_w}:{frame_h}",
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "pipe:1"
+            ]
+            proc = subprocess.Popen(
+                extract_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=frame_size * 4
+            )
+            prev_desc = None
+            frame_idx = 0
+
+            while True:
+                raw = proc.stdout.read(frame_size)
+                if len(raw) < frame_size:
+                    break
+                timestamp = frame_idx * effective_interval
+                frame_np = np.frombuffer(raw, dtype=np.uint8).reshape(frame_h, frame_w, 3)
+
+                # Downsample on GPU to 320x180 for 3x3 block scene-change detection
+                t_frame = torch.from_numpy(frame_np.copy()).unsqueeze(0).permute(0, 3, 1, 2).float().to(self.device) / 255.0
+                t_small = F.interpolate(t_frame, size=(180, 320), mode="bilinear", align_corners=False)
+                curr_desc = self._compute_3x3_block_descriptors(t_small)
+                if prev_desc is not None:
+                    sc = self._eval_scene_transition(prev_desc, curr_desc, frame_idx, sample_fps, fps)
+                    if sc is not None:
+                        scene_changes.append(sc)
+                prev_desc = curr_desc
+
+                # Run YOLO pose + object tracking on the same decoded frame
+                self._process_yolo_frame(
+                    frame_np=frame_np,
+                    timestamp=timestamp,
+                    fps=fps,
+                    frame_w=frame_w,
+                    frame_h=frame_h,
+                    frame_idx=frame_idx,
+                    is_stage_perf=is_stage_perf,
+                    spatial_events=spatial_events,
+                )
+                frame_idx += 1
+
+            proc.wait()
+        except Exception as e:
+            logger.error(f"Single-pass vision analysis failed: {e}", exc_info=True)
+
+        elapsed = time.perf_counter() - t0
+        logger.info(
+            f"Single-pass vision analysis complete in {elapsed:.2f}s: "
+            f"{len(scene_changes)} scenes, {len(spatial_events)} spatial events."
+        )
+        return scene_changes, spatial_events
+
+    def detect_spatial_events(
+        self,
+        source_path: str,
+        duration: float,
+        fps: float,
+        content_profile: Optional[str] = None,
+    ) -> List[SpatialEvent]:
         """Runs 3-tier tracking hierarchy (YOLO11s-Pose primary + ByteTrack, YOLO object detector, Saliency)."""
         spatial_events = []
         logger.info(f"Running 3-tier spatial detection (sampling every {POSE_SAMPLE_INTERVAL}s)...")
@@ -403,6 +631,9 @@ class VisionSpoke:
                 idx += 1
             return spatial_events
 
+        resolved_profile = (content_profile or os.getenv("AETHER_CONTENT_PROFILE", "")).upper()
+        is_stage_perf = "STAGE_PERFORMANCE" in resolved_profile
+
         try:
             effective_interval = 1.0 if duration > 3600.0 else POSE_SAMPLE_INTERVAL
             sample_fps = 1.0 / effective_interval
@@ -426,8 +657,6 @@ class VisionSpoke:
             frame_idx = 0
 
             import numpy as np
-            import torch
-            import kornia
 
             while True:
                 raw = proc.stdout.read(frame_size)
@@ -436,137 +665,16 @@ class VisionSpoke:
 
                 timestamp = frame_idx * effective_interval
                 frame_np = np.frombuffer(raw, dtype=np.uint8).reshape(frame_h, frame_w, 3)
-
-                detected = False
-
-                frame_events = []
-
-                # Tier 1: Primary Human Detection & Pose Tracking (YOLO11s-Pose + ByteTrack)
-                if getattr(self, 'yolo_pose_model', "mock") != "mock":
-                    try:
-                        try:
-                            pose_results = self.yolo_pose_model.track(
-                                frame_np, persist=True, tracker="bytetrack.yaml",
-                                classes=[0], verbose=False, conf=0.3
-                            )
-                        except Exception:
-                            pose_results = self.yolo_pose_model(
-                                frame_np, classes=[0], verbose=False, conf=0.3
-                            )
-
-                        if pose_results and len(pose_results) > 0 and pose_results[0].boxes is not None and len(pose_results[0].boxes) > 0:
-                            boxes = pose_results[0].boxes.xywhn.cpu().numpy()
-                            confs = pose_results[0].boxes.conf.cpu().numpy()
-                            track_ids = (
-                                pose_results[0].boxes.id.int().cpu().tolist()
-                                if pose_results[0].boxes.id is not None
-                                else list(range(len(boxes)))
-                            )
-                            kps = pose_results[0].keypoints.data if pose_results[0].keypoints is not None else None
-
-                            for i in range(len(boxes)):
-                                bbox = tuple(float(v) for v in boxes[i])
-                                keypoints = []
-                                if kps is not None and i < len(kps):
-                                    keypoints_raw = kps[i].cpu().numpy()
-                                    keypoints = [
-                                        (float(kp[0] / frame_w), float(kp[1] / frame_h), float(kp[2]))
-                                        for kp in keypoints_raw
-                                    ]
-                                gesture = self._classify_gesture(keypoints)
-                                tid = track_ids[i] if i < len(track_ids) else i
-                                ev = SpatialEvent(
-                                    timestamp=timestamp,
-                                    frame_idx=int(timestamp * fps),
-                                    track_id=int(tid),
-                                    label="person",
-                                    bbox=bbox,
-                                    confidence=float(confs[i]),
-                                    keypoints=keypoints,
-                                    action_label=gesture
-                                )
-                                frame_events.append(ev)
-                                spatial_events.append(ev)
-                            detected = True
-                    except Exception as e:
-                        logger.warning(f"Pose tracking error at frame {frame_idx}: {e}")
-
-                # Tier 2: Non-Human Object Detection (YOLOE / YOLOv8s with ByteTrack persistence)
-                if getattr(self, 'yoloe_model', None) is not None:
-                    try:
-                        try:
-                            obj_results = self.yoloe_model.track(
-                                frame_np, persist=True, tracker="bytetrack.yaml",
-                                verbose=False, conf=0.25
-                            )
-                        except Exception:
-                            obj_results = self.yoloe_model(frame_np, verbose=False, conf=0.25)
-
-                        if obj_results and len(obj_results) > 0 and obj_results[0].boxes is not None and len(obj_results[0].boxes) > 0:
-                            obj_boxes = obj_results[0].boxes.xywhn.cpu().numpy()
-                            obj_classes = obj_results[0].boxes.cls.cpu().numpy()
-                            obj_confs = obj_results[0].boxes.conf.cpu().numpy()
-                            obj_names = obj_results[0].names
-                            obj_track_ids = (
-                                obj_results[0].boxes.id.int().cpu().tolist()
-                                if obj_results[0].boxes.id is not None
-                                else None
-                            )
-
-                            for j in range(len(obj_boxes)):
-                                cls_id = int(obj_classes[j])
-                                label = obj_names[cls_id] if obj_names else "object"
-                                # Exclude person if pose model is active, avoiding duplicate person records
-                                if getattr(self, 'yolo_pose_model', "mock") != "mock" and label.lower() in ("person", "human"):
-                                    continue
-                                bbox = tuple(float(v) for v in obj_boxes[j])
-                                tid = (100 + obj_track_ids[j]) if obj_track_ids and j < len(obj_track_ids) else (100 + j)
-                                ev = SpatialEvent(
-                                    timestamp=timestamp,
-                                    frame_idx=int(timestamp * fps),
-                                    track_id=int(tid),
-                                    label=label,
-                                    bbox=bbox,
-                                    confidence=float(obj_confs[j]),
-                                    keypoints=[]
-                                )
-                                frame_events.append(ev)
-                                spatial_events.append(ev)
-                                detected = True
-                    except Exception as e:
-                        logger.warning(f"Object detection error at frame {frame_idx}: {e}")
-
-                # Associate hand-to-object proximity for detected objects in this frame
-                if frame_events:
-                    associate_hand_object_proximity(frame_events)
-
-                # Synthetic demonstration ROI fallback if gestures indicate active demo but no COCO object detected
-                # Gated: Disabled for STAGE_PERFORMANCE (stand-up comedy, monologues)
-                is_stage_perf = "STAGE_PERFORMANCE" in os.getenv("AETHER_CONTENT_PROFILE", "").upper()
-                if not is_stage_perf:
-                    for p_ev in [e for e in frame_events if e.label == "person"]:
-                        existing_objs = [e for e in frame_events if e.label != "person"]
-                        synth_roi = generate_synthetic_demonstration_roi(p_ev, existing_objs)
-                        if synth_roi is not None:
-                            frame_events.append(synth_roi)
-                            spatial_events.append(synth_roi)
-                            detected = True
-
-                # Tier 3: Spectral Residual Saliency (Kornia fallback)
-                if not detected:
-                    frame_tensor = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(1, frame_h, frame_w, 3)
-                    frame_tensor = frame_tensor.permute(0, 3, 1, 2).float().to(self.device) / 255.0
-                    gray = kornia.color.rgb_to_grayscale(frame_tensor)
-                    spatial_events.append(SpatialEvent(
-                        timestamp=timestamp,
-                        frame_idx=int(timestamp * fps),
-                        track_id=0,
-                        label="saliency",
-                        bbox=(0.5, 0.5, 1.0, 1.0),
-                        confidence=0.1
-                    ))
-
-
+                self._process_yolo_frame(
+                    frame_np=frame_np,
+                    timestamp=timestamp,
+                    fps=fps,
+                    frame_w=frame_w,
+                    frame_h=frame_h,
+                    frame_idx=frame_idx,
+                    is_stage_perf=is_stage_perf,
+                    spatial_events=spatial_events,
+                )
                 frame_idx += 1
 
             proc.wait()

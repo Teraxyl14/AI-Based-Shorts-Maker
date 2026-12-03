@@ -5,12 +5,15 @@ Zero external pip dependencies (built on Python standard library).
 """
 
 import os
+import re
 import sys
 import json
 import time
 import logging
 import mimetypes
 import subprocess
+import threading
+from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -18,10 +21,21 @@ from urllib.parse import urlparse, parse_qs
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
-DATA_DIR = os.path.join(BASE_DIR, "data")
+_env_data_dir = os.getenv("AETHER_DATA_DIR")
+_local_data_dir = os.path.join(BASE_DIR, "data")
+if _env_data_dir:
+    DATA_DIR = os.path.abspath(_env_data_dir)
+elif os.path.isdir("/data") and not os.path.isdir(os.path.join(_local_data_dir, "input_videos")):
+    DATA_DIR = "/data"
+else:
+    DATA_DIR = _local_data_dir
 INPUT_VIDEOS_DIR = os.path.join(DATA_DIR, "input_videos")
 OUTPUT_SHORTS_DIR = os.path.join(DATA_DIR, "output_shorts")
+NARRATIVE_RENDERS_DIR = os.path.join(DATA_DIR, "narrative_renders")
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+
+_STATE_LOCK = threading.Lock()
+_PROBE_CACHE: dict = {}
 
 # Pipeline tracking state
 LIVE_STATE = {
@@ -44,7 +58,16 @@ LIVE_STATE = {
 }
 
 def probe_video(path: str) -> dict:
-    """Probes video metadata via ffprobe."""
+    """Probes video metadata via ffprobe with (path, mtime, size) caching."""
+    try:
+        st = os.stat(path)
+        cache_key = (os.path.abspath(path), st.st_mtime, st.st_size)
+        if cache_key in _PROBE_CACHE:
+            return dict(_PROBE_CACHE[cache_key])
+    except OSError:
+        cache_key = None
+
+    result = None
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -58,27 +81,36 @@ def probe_video(path: str) -> dict:
             streams = data.get("streams", [])
             v_stream = next((s for s in streams if s.get("width")), {})
             dur = float(fmt.get("duration", 0.0))
-            return {
+            size_b = int(fmt.get("size", os.path.getsize(path)))
+            result = {
                 "duration": round(dur, 2),
                 "duration_formatted": f"{int(dur // 60):02d}:{int(dur % 60):02d}",
-                "size_bytes": int(fmt.get("size", os.path.getsize(path))),
-                "size_mb": round(int(fmt.get("size", os.path.getsize(path))) / (1024 * 1024), 1),
+                "size_bytes": size_b,
+                "size_mb": round(size_b / (1024 * 1024), 1),
                 "width": v_stream.get("width", 0),
                 "height": v_stream.get("height", 0),
                 "codec": v_stream.get("codec_name", "unknown")
             }
     except Exception:
         pass
-    size_b = os.path.getsize(path) if os.path.exists(path) else 0
-    return {
-        "duration": 0.0,
-        "duration_formatted": "--:--",
-        "size_bytes": size_b,
-        "size_mb": round(size_b / (1024 * 1024), 1),
-        "width": 0,
-        "height": 0,
-        "codec": "unknown"
-    }
+
+    if result is None:
+        size_b = os.path.getsize(path) if os.path.exists(path) else 0
+        result = {
+            "duration": 0.0,
+            "duration_formatted": "--:--",
+            "size_bytes": size_b,
+            "size_mb": round(size_b / (1024 * 1024), 1),
+            "width": 0,
+            "height": 0,
+            "codec": "unknown"
+        }
+
+    if cache_key is not None:
+        if len(_PROBE_CACHE) > 512:
+            _PROBE_CACHE.clear()
+        _PROBE_CACHE[cache_key] = dict(result)
+    return result
 
 def classify_video_content(probe: dict, filename: str = "") -> dict:
     """
@@ -276,11 +308,21 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
             q_params = parse_qs(parsed.query)
             target_folder = q_params.get("folder", [INPUT_VIDEOS_DIR])[0].strip()
 
-            # Path sanitization: resolve and verify directory exists
+            # Path sanitization: resolve and verify directory exists (Docker /data mount aware)
             try:
-                real_dir = os.path.abspath(os.path.realpath(target_folder)) if target_folder else INPUT_VIDEOS_DIR
-                if not os.path.exists(real_dir) or not os.path.isdir(real_dir):
+                norm_target = target_folder.replace("\\", "/").lstrip("./")
+                if not target_folder or norm_target == "data/input_videos":
                     real_dir = INPUT_VIDEOS_DIR
+                elif norm_target.startswith("data/"):
+                    rel_sub = norm_target[len("data/"):]
+                    real_dir = os.path.abspath(os.path.join(DATA_DIR, rel_sub))
+                    if not os.path.isdir(real_dir):
+                        real_dir = INPUT_VIDEOS_DIR
+                else:
+                    real_dir = os.path.abspath(os.path.realpath(target_folder))
+                    if not os.path.isdir(real_dir):
+                        alt_dir = os.path.abspath(os.path.join(DATA_DIR, target_folder))
+                        real_dir = alt_dir if os.path.isdir(alt_dir) else INPUT_VIDEOS_DIR
             except Exception:
                 real_dir = INPUT_VIDEOS_DIR
 
@@ -383,9 +425,13 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
 
-                    # List shorts in this hash directory
-                    for idx in range(1, 10):
-                        vid_name = f"short_{idx}.mp4"
+                    # List all short_<N>.mp4 files dynamically in numeric order
+                    short_files = []
+                    for fname in os.listdir(h_path):
+                        m = re.match(r"^short_(\d+)\.mp4$", fname)
+                        if m:
+                            short_files.append((int(m.group(1)), fname))
+                    for idx, vid_name in sorted(short_files):
                         vid_path = os.path.join(h_path, vid_name)
                         if os.path.exists(vid_path):
                             thumb_name = f"thumbnail_{idx}.jpg"
@@ -413,6 +459,7 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                                 "sync_delta_ms": 0.33,
                                 "resolution": f"{w_res}x{h_res}",
                                 "aspect_ratio": "9:16",
+                                "framing_mode": short_info.get("framing_mode", "CINEMATIC_3ZONE_916"),
                                 "hook_score": short_info.get("hook_score", 0.88),
                                 "retention_score": short_info.get("retention_score", 0.85)
                             })
@@ -555,31 +602,100 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
             self._send_json(default_config)
             return
 
+        # ── Route: GET /api/generative/status (Track 2 AI Story Generation Telemetry) ──
+        if path == "/api/generative/status":
+            gen_state = LIVE_STATE.get("generative_state", {
+                "status": "idle",
+                "story_title": None,
+                "genre": None,
+                "narrative_mode": None,
+                "current_shot": 0,
+                "total_shots": 0,
+                "master_video_path": None,
+                "scene_clips": [],
+                "elapsed_seconds": 0.0,
+                "recent_logs": []
+            })
+            self._send_json(gen_state)
+            return
+
         # ── Route 11: GET /api/extraction_memory (Timeline Coverage & Past Batches) ──
         if path.startswith("/api/extraction_memory"):
             query = parse_qs(parsed.query)
             video_name = query.get("video_name", [None])[0]
             video_hash = query.get("hash", [None])[0]
 
-            from wsl2_gpu.extraction_memory import get_video_extraction_summary
-            target_path = None
+            from wsl2_gpu.extraction_memory import get_video_extraction_summary, load_extraction_ledger
             if video_name:
                 target_path = os.path.join(INPUT_VIDEOS_DIR, video_name)
-            elif video_hash:
-                target_path = video_hash
-
-            if target_path:
                 summary = get_video_extraction_summary(target_path)
                 self._send_json(summary)
+            elif video_hash:
+                ledger = load_extraction_ledger()
+                rec = ledger.get(video_hash)
+                if not rec:
+                    self._send_json({
+                        "exists": False,
+                        "hash": video_hash,
+                        "total_shorts_generated": 0,
+                        "batches_count": 0,
+                        "coverage_percent": 0.0,
+                        "batches": [],
+                    })
+                else:
+                    total_extracted_time = sum((e - s) for s, e in rec.get("extracted_intervals", []))
+                    dur = max(1.0, float(rec.get("video_duration_seconds", 1.0)))
+                    self._send_json({
+                        "exists": True,
+                        "hash": video_hash,
+                        "source_file": rec.get("source_file", ""),
+                        "video_duration_seconds": dur,
+                        "total_shorts_generated": rec.get("total_shorts_generated", 0),
+                        "batches_count": len(rec.get("batches", [])),
+                        "coverage_percent": min(100.0, round((total_extracted_time / dur) * 100.0, 1)),
+                        "extracted_intervals": rec.get("extracted_intervals", []),
+                        "batches": rec.get("batches", []),
+                    })
             else:
                 self._send_json({"error": "Missing video_name or hash parameter"}, 400)
+            return
+
+        # ── Route 11b: GET /api/shorts/stream?name=... (Narrative Story Player Stream) ──
+        if path == "/api/shorts/stream":
+            query = parse_qs(parsed.query)
+            req_name = os.path.basename((query.get("name", [""])[0] or "").strip())
+            if not req_name:
+                self._send_json({"error": "Missing name parameter"}, 400)
+                return
+            search_roots = [
+                os.path.abspath(NARRATIVE_RENDERS_DIR),
+                os.path.abspath(os.path.join(OUTPUT_SHORTS_DIR, "ai_generative_stories")),
+                os.path.abspath(OUTPUT_SHORTS_DIR),
+            ]
+            found_media = None
+            for root_dir in search_roots:
+                if not os.path.exists(root_dir):
+                    continue
+                for r, _, files in os.walk(root_dir):
+                    if req_name in files:
+                        cand = os.path.abspath(os.path.join(r, req_name))
+                        if cand.startswith(root_dir + os.sep) and os.path.isfile(cand):
+                            found_media = cand
+                            break
+                if found_media:
+                    break
+            if not found_media:
+                self._send_json({"error": f"Stream file not found: {req_name}"}, 404)
+                return
+            self._serve_media_with_range(found_media)
             return
 
         # ── Route 12: GET /api/media/{hash}/{file} (HTTP Range Video Streaming) ──
         if path.startswith("/api/media/"):
             rel_path = path[len("/api/media/"):].strip("/")
-            full_media_path = os.path.normpath(os.path.join(OUTPUT_SHORTS_DIR, rel_path))
-            if not full_media_path.startswith(os.path.abspath(OUTPUT_SHORTS_DIR)):
+            base_out = os.path.abspath(OUTPUT_SHORTS_DIR)
+            full_media_path = os.path.abspath(os.path.normpath(os.path.join(base_out, rel_path)))
+            if not full_media_path.startswith(base_out + os.sep):
                 self._send_json({"error": "Forbidden path access"}, 403)
                 return
             if not os.path.exists(full_media_path) or not os.path.isfile(full_media_path):
@@ -590,8 +706,9 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
             return
 
         # ── Static fallback ──
-        static_file = os.path.normpath(os.path.join(STATIC_DIR, path.lstrip("/")))
-        if static_file.startswith(os.path.abspath(STATIC_DIR)) and os.path.exists(static_file) and os.path.isfile(static_file):
+        base_static = os.path.abspath(STATIC_DIR)
+        static_file = os.path.abspath(os.path.normpath(os.path.join(base_static, path.lstrip("/"))))
+        if static_file.startswith(base_static + os.sep) and os.path.exists(static_file) and os.path.isfile(static_file):
             content_type, _ = mimetypes.guess_type(static_file)
             self._serve_file(static_file, content_type or "application/octet-stream")
             return
@@ -634,12 +751,24 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                 with open(config_file, "w", encoding="utf-8") as cf:
                     json.dump(current_config, cf, indent=2)
 
-                # Sync live state
-                if "operating_mode" in data:
-                    LIVE_STATE["operating_mode"] = data["operating_mode"]
-                if "target_shorts_count" in data:
-                    LIVE_STATE["total_clips"] = int(data["target_shorts_count"])
-                    os.environ["AETHER_TARGET_SHORTS"] = str(data["target_shorts_count"])
+                # Sync live state & unified operating_mode with daemon_config.json
+                with _STATE_LOCK:
+                    if "operating_mode" in data:
+                        LIVE_STATE["operating_mode"] = data["operating_mode"]
+                        d_cfg_file = os.path.join(DATA_DIR, "daemon_config.json")
+                        d_cfg = {}
+                        if os.path.exists(d_cfg_file):
+                            try:
+                                with open(d_cfg_file, "r", encoding="utf-8") as df:
+                                    d_cfg = json.load(df)
+                            except Exception:
+                                pass
+                        d_cfg["mode"] = data["operating_mode"]
+                        with open(d_cfg_file, "w", encoding="utf-8") as df:
+                            json.dump(d_cfg, df, indent=2)
+                    if "target_shorts_count" in data:
+                        LIVE_STATE["total_clips"] = int(data["target_shorts_count"])
+                        os.environ["AETHER_TARGET_SHORTS"] = str(data["target_shorts_count"])
 
                 self._send_json({"status": "success", "config": current_config})
             except Exception as e:
@@ -722,18 +851,38 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                 if not whisper_lang:
                     whisper_lang = "auto"
 
-                # Trigger pipeline through docker exec or nats trigger with target_shorts parameter
-                cmd = [
-                    "docker", "exec", "-d",
-                    "-e", f"AETHER_TARGET_SHORTS={target_count}",
-                    "-e", f"AETHER_CONTENT_PROFILE={profile.get('type', 'GENERAL_VIDEO')}",
-                    "-e", f"AETHER_VLM_PERSONA={profile.get('recommended_persona', 'VIRAL_HOOK')}",
-                    "-e", f"AETHER_FRAMING_MODE={framing_mode}",
-                    "-e", f"AETHER_WHISPER_LANGUAGE={whisper_lang}",
-                    "aether-orchestrator",
-                    "python3", "wsl2_gpu/trigger_ingest.py", f"/data/input_videos/{canonical_name}", str(target_count)
-                ]
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # Trigger pipeline via direct NATS if inside container or reachable, else docker exec
+                container_video_path = f"/data/input_videos/{canonical_name}"
+                dispatched_direct = False
+                try:
+                    import asyncio
+                    from wsl2_gpu.trigger_ingest import trigger_ingest
+                    nats_url = os.getenv("NATS_URL", "nats://localhost:4222")
+                    asyncio.run(trigger_ingest(
+                        nats_url=nats_url,
+                        source_path=container_video_path if os.path.exists("/data") else dest_in_mount,
+                        target_shorts_count=target_count,
+                        framing_mode=framing_mode,
+                        content_profile=profile.get("type", "GENERAL_VIDEO"),
+                        vlm_persona=profile.get("recommended_persona", "VIRAL_HOOK"),
+                        whisper_language=whisper_lang,
+                    ))
+                    dispatched_direct = True
+                except Exception:
+                    pass
+
+                if not dispatched_direct:
+                    cmd = [
+                        "docker", "exec", "-d",
+                        "-e", f"AETHER_TARGET_SHORTS={target_count}",
+                        "-e", f"AETHER_CONTENT_PROFILE={profile.get('type', 'GENERAL_VIDEO')}",
+                        "-e", f"AETHER_VLM_PERSONA={profile.get('recommended_persona', 'VIRAL_HOOK')}",
+                        "-e", f"AETHER_FRAMING_MODE={framing_mode}",
+                        "-e", f"AETHER_WHISPER_LANGUAGE={whisper_lang}",
+                        "aether-orchestrator",
+                        "python3", "wsl2_gpu/trigger_ingest.py", container_video_path, str(target_count)
+                    ]
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
                 self._send_json({
                     "status": "success",
@@ -782,7 +931,15 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                 playlist = data.get("playlist_id")
                 notify = data.get("notify_subscribers", True)
 
-                if not vid_path or not os.path.exists(vid_path):
+                if not vid_path:
+                    self._send_json({"status": "error", "error": "Missing video_path"}, 400)
+                    return
+                # Map container /data/... path to host DATA_DIR when running on host
+                if vid_path.startswith("/data/") and not os.path.exists(vid_path):
+                    mapped_path = os.path.join(DATA_DIR, vid_path[len("/data/"):].replace("/", os.sep))
+                    if os.path.exists(mapped_path):
+                        vid_path = mapped_path
+                if not os.path.exists(vid_path):
                     self._send_json({"status": "error", "error": f"Video file not found: {vid_path}"}, 404)
                     return
 
@@ -866,29 +1023,178 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                     "message": f"⬇️ Initiating download: {video_url}"
                 })
 
+                auto_ingest = bool(data.get("auto_ingest", False))
                 from wsl2_gpu.trending_spoke import download_candidate_video
-                import threading
                 def _bg_download():
                     try:
-                        fpath = download_candidate_video(video_url, output_dir=INPUT_VIDEOS_DIR)
+                        staging_dir = os.path.join(DATA_DIR, "_staging")
+                        os.makedirs(staging_dir, exist_ok=True)
+                        fpath = download_candidate_video(video_url, output_dir=staging_dir)
                         if fpath and os.path.exists(fpath):
                             fname = os.path.basename(fpath)
-                            LIVE_STATE["recent_logs"].append({
-                                "time": time.strftime("%H:%M:%S"),
-                                "level": "SUCCESS",
-                                "message": f"✅ Downloaded and registered: {fname}"
-                            })
-                            LIVE_STATE["total_videos_downloaded"] = LIVE_STATE.get("total_videos_downloaded", 0) + 1
+                            if auto_ingest:
+                                os.makedirs(INPUT_VIDEOS_DIR, exist_ok=True)
+                                dest = os.path.join(INPUT_VIDEOS_DIR, fname)
+                                os.replace(fpath, dest)
+                            with _STATE_LOCK:
+                                LIVE_STATE["recent_logs"].append({
+                                    "time": time.strftime("%H:%M:%S"),
+                                    "level": "SUCCESS",
+                                    "message": f"✅ Downloaded ({'queued' if auto_ingest else 'staged'}): {fname}"
+                                })
+                                LIVE_STATE["total_videos_downloaded"] = LIVE_STATE.get("total_videos_downloaded", 0) + 1
                     except Exception as err:
                         logging.getLogger("AetherWebServer").error(f"Background download failed: {err}")
-                        LIVE_STATE["recent_logs"].append({
-                            "time": time.strftime("%H:%M:%S"),
-                            "level": "WARN",
-                            "message": f"⚠️ Download failed: {err}"
-                        })
+                        with _STATE_LOCK:
+                            LIVE_STATE["recent_logs"].append({
+                                "time": time.strftime("%H:%M:%S"),
+                                "level": "WARN",
+                                "message": f"⚠️ Download failed: {err}"
+                            })
 
                 threading.Thread(target=_bg_download, daemon=True).start()
                 self._send_json({"status": "downloading", "message": f"Started download for {video_url}"})
+            except Exception as e:
+                self._send_json({"status": "error", "error": str(e)}, 500)
+            return
+
+        # ── Route: POST /api/generative/story (Initiate Multi-Shot AI Narrative Synthesis) ──
+        if path == "/api/generative/story":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+                data = json.loads(body)
+                topic = data.get("topic", "Cyberpunk heist").strip()
+                genre_str = data.get("genre", "PHOTOREAL_CINEMATIC").upper()
+                mode_str = data.get("narrative_mode", "SINGLE_CONTINUOUS_STORY").upper()
+                num_shots = int(data.get("num_shots", 4))
+
+                from wsl2_gpu.script_director import ScriptDirector, NarrativeGenre, NarrativeMode
+                from wsl2_gpu.generative_spoke import HeadlessVideoOrchestrator
+                import threading
+
+                genre = getattr(NarrativeGenre, genre_str, NarrativeGenre.PHOTOREAL_CINEMATIC)
+                narrative_mode = getattr(NarrativeMode, mode_str, NarrativeMode.SINGLE_CONTINUOUS_STORY)
+
+                director = ScriptDirector()
+                story = director.generate_story_script(
+                    topic=topic,
+                    genre=genre,
+                    narrative_mode=narrative_mode,
+                    num_shots=num_shots
+                )
+
+                LIVE_STATE["generative_state"] = {
+                    "status": "processing",
+                    "story_title": story.story_title,
+                    "genre": story.genre.value,
+                    "narrative_mode": story.narrative_mode.value,
+                    "character_sheet": story.character_sheet_prompt,
+                    "current_shot": 1,
+                    "total_shots": len(story.shots),
+                    "master_video_path": None,
+                    "scene_clips": [],
+                    "elapsed_seconds": 0.0,
+                    "recent_logs": [f"🎬 Script generated: '{story.story_title}' ({len(story.shots)} shots)"]
+                }
+
+                LIVE_STATE["recent_logs"].append({
+                    "time": time.strftime("%H:%M:%S"),
+                    "level": "INFO",
+                    "message": f"✨ AI Story Generation started: '{story.story_title}' ({story.genre.value})"
+                })
+
+                def _bg_generate():
+                    try:
+                        wf_template = os.path.join(os.path.dirname(__file__), "comfyui_workflows", "wan14b_i2v_api.json")
+                        renders_dir = os.path.join(DATA_DIR, "narrative_renders")
+                        comfy_addr = os.getenv("COMFYUI_SERVER_ADDRESS", "127.0.0.1:8188")
+                        orchestrator = HeadlessVideoOrchestrator(
+                            server_address=comfy_addr,
+                            workflow_api_json_path=wf_template,
+                            output_dir=renders_dir,
+                            dry_run=False,
+                        )
+                        orchestrator.dry_run = not orchestrator.is_comfyui_reachable()
+
+                        anchor_img = Path(renders_dir) / "initial_anchor.png"
+                        if not anchor_img.exists():
+                            anchor_img.parent.mkdir(parents=True, exist_ok=True)
+                            try:
+                                from wsl2_gpu.generative_spoke import VisualSceneSynthesizer
+                                VisualSceneSynthesizer.render_scene_frame(
+                                    prompt=story.character_sheet_prompt,
+                                    shot_id=1,
+                                    output_path=anchor_img,
+                                    width=720,
+                                    height=1280,
+                                    seed=story.shots[0].seed if story.shots else 42001,
+                                )
+                            except Exception:
+                                subprocess.run([
+                                    "ffmpeg", "-y", "-f", "lavfi",
+                                    "-i", "color=c=0x060a12:s=720x1280:d=0.1",
+                                    "-vframes", "1", str(anchor_img)
+                                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                        scene_dicts = [
+                            {
+                                "shot_id": s.shot_id,
+                                "prompt": s.action_prompt,
+                                "dialogue": s.dialogue,
+                                "seed": s.seed,
+                                "width": 720,
+                                "height": 1280,
+                                "num_frames": s.frame_count,
+                                "fps": s.fps
+                            }
+                            for s in story.shots
+                        ]
+
+                        def _on_shot_progress(shot_idx: int, total_shots: int, status_msg: str):
+                            with _STATE_LOCK:
+                                gs = LIVE_STATE.get("generative_state", {})
+                                gs["current_shot"] = shot_idx
+                                gs["total_shots"] = total_shots
+                                gs.setdefault("recent_logs", []).append(f"Shot {shot_idx}/{total_shots}: {status_msg}")
+
+                        res = orchestrator.execute_narrative_pipeline_sync(
+                            initial_anchor_image=anchor_img,
+                            scenes=scene_dicts,
+                            negative_prompt=story.negative_prompt,
+                            progress_callback=_on_shot_progress,
+                        )
+
+                        with _STATE_LOCK:
+                            LIVE_STATE["generative_state"]["status"] = "completed"
+                            LIVE_STATE["generative_state"]["current_shot"] = len(scene_dicts)
+                            LIVE_STATE["generative_state"]["master_video_path"] = res.get("master_video_path")
+                            LIVE_STATE["generative_state"]["scene_clips"] = res.get("scene_clips", [])
+                            LIVE_STATE["recent_logs"].append({
+                                "time": time.strftime("%H:%M:%S"),
+                                "level": "SUCCESS",
+                                "message": f"🎉 AI Story Master Video rendered: {os.path.basename(res.get('master_video_path', ''))}"
+                            })
+                    except Exception as err:
+                        logging.getLogger("AetherWebServer").error(f"Generative pipeline error: {err}")
+                        with _STATE_LOCK:
+                            LIVE_STATE["generative_state"]["status"] = "failed"
+                            LIVE_STATE["generative_state"]["error"] = str(err)
+                            LIVE_STATE["recent_logs"].append({
+                                "time": time.strftime("%H:%M:%S"),
+                                "level": "ERROR",
+                                "message": f"❌ AI Story Generation failed: {err}"
+                            })
+
+                threading.Thread(target=_bg_generate, daemon=True).start()
+
+                self._send_json({
+                    "status": "started",
+                    "story_title": story.story_title,
+                    "total_shots": len(story.shots),
+                    "genre": story.genre.value,
+                    "narrative_mode": story.narrative_mode.value
+                })
             except Exception as e:
                 self._send_json({"status": "error", "error": str(e)}, 500)
             return
@@ -904,7 +1210,8 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
         except Exception as e:
             self._send_json({"error": f"Failed to serve file: {e}"}, 500)
 
@@ -930,16 +1237,17 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
 
-                with open(file_path, "rb") as f:
-                    f.seek(start)
-                    bytes_to_send = length
-                    while bytes_to_send > 0:
-                        chunk_size = min(bytes_to_send, 64 * 1024)
-                        chunk = f.read(chunk_size)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        bytes_to_send -= len(chunk)
+                if self.command != "HEAD":
+                    with open(file_path, "rb") as f:
+                        f.seek(start)
+                        bytes_to_send = length
+                        while bytes_to_send > 0:
+                            chunk_size = min(bytes_to_send, 64 * 1024)
+                            chunk = f.read(chunk_size)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            bytes_to_send -= len(chunk)
                 return
             except (ConnectionResetError, BrokenPipeError):
                 return
@@ -954,28 +1262,38 @@ class AetherDashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
 
-            with open(file_path, "rb") as f:
-                while True:
-                    chunk = f.read(64 * 1024)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            if self.command != "HEAD":
+                with open(file_path, "rb") as f:
+                    while True:
+                        chunk = f.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
         except (ConnectionResetError, BrokenPipeError):
             pass
 
     def _send_json(self, data: dict, status: int = 200):
         body = json.dumps(data, indent=2).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
+
+
+class AetherHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    request_queue_size = 128
 
 
 def main():
     port = int(os.environ.get("PORT", 8888))
     os.makedirs(STATIC_DIR, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", port), AetherDashboardHandler)
+    server = AetherHTTPServer(("0.0.0.0", port), AetherDashboardHandler)
     print(f"==========================================================")
     print(f" Project Aether Frontend Platform Server")
     print(f" Web UI available at: http://localhost:{port}")

@@ -1,0 +1,87 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "Wan2_1-I2V-14B-720P_fp8_e4m3fn.safetensors",
+      "weight_dtype": "fp8_e4m3fn"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "umt5-xxl-enc-fp8_e4m3fn.safetensors",
+      "type": "wan"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "Wan2_1_VAE_bf16.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "KSampler",
+    "inputs": {
+      "cfg": 6.0,
+      "denoise": 1.0,
+      "latent_image": ["15", 0],
+      "model": ["1", 0],
+      "negative": ["7", 0],
+      "positive": ["6", 0],
+      "sampler_name": "euler",
+      "scheduler": "flow_shift",
+      "seed": 42001,
+      "steps": 20
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["2", 0],
+      "text": "Cinematic 35mm film shot, photorealistic 8k, ARRI Alexa LF, natural volumetric lighting, shallow depth of field, subtle film grain, 24fps"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["2", 0],
+      "text": "cartoon, 3d render, anime, cgi, plastic, oversaturated, blurry, bad anatomy, duplicate, deformed, watermark, subtitles"
+    }
+  },
+  "8": {
+    "class_type": "VAEDecodeTiled",
+    "inputs": {
+      "samples": ["3", 0],
+      "tile_size": 512,
+      "vae": ["4", 0]
+    }
+  },
+  "9": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "crf": 18,
+      "format": "video/h264-mp4",
+      "fps": 24,
+      "images": ["8", 0],
+      "pingpong": false,
+      "save_output": true
+    }
+  },
+  "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "initial_anchor_9x16.png"
+    }
+  },
+  "15": {
+    "class_type": "WanImageToVideo",
+    "inputs": {
+      "height": 1280,
+      "image": ["10", 0],
+      "length": 81,
+      "positive": ["6", 0],
+      "vae": ["4", 0],
+      "width": 720
+    }
+  }
+}

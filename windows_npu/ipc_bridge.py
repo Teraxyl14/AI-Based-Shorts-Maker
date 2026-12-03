@@ -16,7 +16,10 @@ def push_transcript_to_redis(
 ):
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     
-    redis_key = f"aether:transcript:{hash(source_path)}"
+    import os
+    norm_base = os.path.basename(source_path.replace("\\", "/")) or source_path
+    path_hash = hashlib.md5(norm_base.encode("utf-8")).hexdigest()
+    redis_key = f"aether:transcript:{path_hash}"
     
     payload = {
         "words": words,

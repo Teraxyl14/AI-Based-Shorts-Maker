@@ -14,12 +14,17 @@ __pycache__/
 .pytest_cache/
 
 # Model weights & cached downloads
+models/
 wsl2_gpu/models/
 data/models/
 
 # Runtime data (videos, outputs, NATS state)
 data/input_videos/*
 data/output_shorts/*
+data/narrative_renders/
+data/_comfy_temp/
+data/_staging/
+data/test_anchor.png
 data/nats_store/
 data/*.json
 data/auth/
@@ -61,3 +66,11 @@ client_secrets*.json
 youtube_token*.json
 credentials.json
 token.json
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/

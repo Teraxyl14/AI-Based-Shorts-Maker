@@ -175,12 +175,14 @@ class AutonomousDaemon:
             logger.error(f"Spoke 1 (Trending) error: {e}")
             return
 
-        # Spoke 2: Quality-Gated Download
+        # Spoke 2: Quality-Gated Download (staged outside WATCH_DIR to prevent double-ingest race)
         try:
             from wsl2_gpu.download_spoke import download_quality_video, purge_processed_source_video
+            staging_dir = os.path.join(DATA_DIR, "_staging")
+            os.makedirs(staging_dir, exist_ok=True)
             dl_res = download_quality_video(
                 target_cand["url"],
-                output_dir=INPUT_VIDEOS_DIR,
+                output_dir=staging_dir,
                 min_height=self.config.get("min_resolution_height", 1080),
                 min_fps=self.config.get("min_fps", 30)
             )
@@ -188,8 +190,11 @@ class AutonomousDaemon:
                 logger.warning("Download spoke could not acquire target video. Pulse ending.")
                 return
 
-            source_path = dl_res["path"]
-            logger.info(f"Video downloaded to: {source_path} ({dl_res['size_mb']} MB)")
+            staged_path = dl_res["path"]
+            os.makedirs(INPUT_VIDEOS_DIR, exist_ok=True)
+            source_path = os.path.join(INPUT_VIDEOS_DIR, os.path.basename(staged_path))
+            os.replace(staged_path, source_path)
+            logger.info(f"Video downloaded & promoted to: {source_path} ({dl_res['size_mb']} MB)")
         except Exception as e:
             logger.error(f"Spoke 2 (Download) error: {e}")
             return
@@ -197,10 +202,15 @@ class AutonomousDaemon:
         # Spoke 3: Trigger Ingest Pipeline
         try:
             from wsl2_gpu.trigger_ingest import trigger_ingest
+            from wsl2_gpu.extraction_memory import compute_video_hash
             nats_url = os.environ.get("NATS_URL", "nats://localhost:4222")
             import asyncio
             logger.info(f"Triggering Aether Core pipeline for: {source_path}")
             asyncio.run(trigger_ingest(nats_url, source_path))
+
+            # Optional synchronous post-ingest poll when waiting for QA certification
+            shorts_dir = os.path.join(OUTPUT_SHORTS_DIR, compute_video_hash(source_path))
+            self._last_dispatched = {"source_path": source_path, "shorts_dir": shorts_dir}
         except Exception as e:
             logger.error(f"Spoke 3 (Aether Core trigger) error: {e}")
             return

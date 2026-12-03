@@ -10,6 +10,7 @@ Phase 2 (Vision & Editorial): Spawned subprocess → Kornia SceneDet + YOLO Pose
 Phase 3 (Render):            Spawned subprocess → OSQP Trajectory + GPU Atlas + NVDEC/NVENC
 """
 
+import glob
 import os
 import sys
 import json
@@ -42,6 +43,7 @@ from wsl2_gpu.vram_orchestrator import (
     run_phase3_render_worker,
 )
 from wsl2_gpu.extraction_memory import (
+    compute_video_hash,
     get_excluded_intervals,
     is_interval_excluded,
 )
@@ -78,10 +80,12 @@ class Orchestrator:
         self.phase2_runner = SubprocessPhaseRunner("phase2_vlm_editorial")
         self.phase3_runner = SubprocessPhaseRunner("phase3_render")
 
-        # Active serial job tracking
+        # Active serial job tracking & recent ingest deduplication
         self.active_state: Optional[PipelineState] = None
         self.active_msg = None  # Original video.ingest message — ACK at the very end
         self.current_job_start_time = None
+        self._recent_ingests: Dict[str, float] = {}
+        self._ingest_dedup_window_s = float(os.getenv("AETHER_INGEST_DEDUP_S", "15.0"))
 
     def _write_pipeline_status(self, stage: str, status: str = "processing", extra: Optional[Dict[str, Any]] = None):
         try:
@@ -104,16 +108,8 @@ class Orchestrator:
 
     async def run(self):
         logger.info(f"Connecting to NATS at {self.nats_url}...")
-
-        # Initialize RMM pool if available
-        try:
-            import rmm
-            rmm.reinitialize(pool_allocator=True, initial_pool_size=4 * 1024**3, maximum_pool_size=6 * 1024**3)
-            logger.info("RAPIDS Memory Manager (RMM) pool initialized.")
-        except ImportError:
-            logger.warning("rmm-cu12 not installed. Bounded RAPIDS pool skipped.")
-        except Exception as e:
-            logger.warning(f"RMM initialization skipped: {e}")
+        # Note: RMM / CUDA contexts are intentionally NOT initialized in the parent process
+        # so Phase 1-3 spawned workers receive the full unfragmented GPU VRAM budget.
 
         self.nc = await nats.connect(self.nats_url)
         self.js = self.nc.jetstream()
@@ -184,25 +180,70 @@ class Orchestrator:
         except nats.errors.TimeoutError:
             pass
 
+    def _purge_stale_outputs(self, output_dir: str) -> None:
+        """Removes stale short/thumbnail artifacts before a new render batch."""
+        patterns = ("short_*.mp4", "thumbnail_*.jpg", "cover_thumbnail_*.jpg")
+        removed = 0
+        for pat in patterns:
+            for stale_path in glob.glob(os.path.join(output_dir, pat)):
+                try:
+                    os.remove(stale_path)
+                    removed += 1
+                except OSError as e:
+                    logger.warning(f"Could not remove stale artifact {stale_path}: {e}")
+        if removed:
+            logger.info(f"Purged {removed} stale output artifact(s) from {output_dir}")
+
     async def _start_pipeline_job(self, msg):
         """Orchestrates the full V3 subprocess-isolated pipeline for one video."""
         try:
             payload = json.loads(msg.data.decode("utf-8"))
             source_path = payload.get("source_path")
             target_count = int(payload.get("target_shorts_count") or os.environ.get("AETHER_TARGET_SHORTS", 4))
+            framing_mode = str(payload.get("framing_mode") or os.environ.get("AETHER_FRAMING_MODE", "CINEMATIC_3ZONE_916"))
+            content_profile = str(payload.get("content_profile") or os.environ.get("AETHER_CONTENT_PROFILE", "AUTO"))
+            vlm_persona = str(payload.get("vlm_persona") or os.environ.get("AETHER_VLM_PERSONA", "VIRAL_HOOK"))
+            whisper_language = str(payload.get("whisper_language") or os.environ.get("AETHER_WHISPER_LANGUAGE", "auto"))
+
             os.environ["AETHER_TARGET_SHORTS"] = str(target_count)
+            os.environ["AETHER_FRAMING_MODE"] = framing_mode
+            os.environ["AETHER_CONTENT_PROFILE"] = content_profile
+            os.environ["AETHER_VLM_PERSONA"] = vlm_persona
+            os.environ["AETHER_WHISPER_LANGUAGE"] = whisper_language
 
             if not source_path or not os.path.exists(source_path):
                 logger.error(f"Ingested file not found: {source_path}. Skipping.")
                 await msg.ack()
                 return
 
-            video_name_hash = hashlib.md5(source_path.encode()).hexdigest()
+            now = time.time()
+            norm_key = os.path.normpath(source_path)
+            last_seen = self._recent_ingests.get(norm_key)
+            if last_seen is not None and (now - last_seen) < self._ingest_dedup_window_s:
+                logger.warning(
+                    f"Skipping duplicate ingest for {source_path} "
+                    f"(seen {now - last_seen:.1f}s ago within {self._ingest_dedup_window_s:.1f}s window)."
+                )
+                await msg.ack()
+                return
+            self._recent_ingests[norm_key] = now
+
+            # Reset per-phase history so prior jobs never leak telemetry into metadata.json
+            self.phase1_runner.reset_history()
+            self.phase2_runner.reset_history()
+            self.phase3_runner.reset_history()
+
+            video_name_hash = compute_video_hash(source_path)
             output_dir = f"/data/output_shorts/{video_name_hash}"
             os.makedirs(output_dir, exist_ok=True)
+            self._purge_stale_outputs(output_dir)
 
             logger.info(f"🚀 Starting V3 subprocess pipeline for: {source_path}")
-            logger.info(f"Target Output Folder: {output_dir}")
+            logger.info(
+                f"Target Output Folder: {output_dir} | "
+                f"shorts={target_count}, framing={framing_mode}, profile={content_profile}, "
+                f"persona={vlm_persona}, lang={whisper_language}"
+            )
 
             self.active_state = PipelineState(
                 source_path=source_path,
@@ -222,7 +263,8 @@ class Orchestrator:
             phase1_result = await asyncio.to_thread(
                 self.phase1_runner.run_phase,
                 run_phase1_asr_worker,
-                (source_path, self.nats_url)
+                (source_path, self.nats_url),
+                kwargs={"task": "transcribe", "language": whisper_language},
             )
 
             if phase1_result.get("status") != "success":
@@ -252,7 +294,13 @@ class Orchestrator:
             phase2_result = await asyncio.to_thread(
                 self.phase2_runner.run_phase,
                 run_phase2_vlm_editorial_worker,
-                (source_path, words_data, self.nats_url)
+                (source_path, words_data, self.nats_url),
+                kwargs={
+                    "target_shorts_count": target_count,
+                    "content_profile": content_profile,
+                    "vlm_persona": vlm_persona,
+                    "framing_mode": framing_mode,
+                },
             )
 
             if phase2_result.get("status") != "success":
@@ -291,7 +339,13 @@ class Orchestrator:
             if len(editorial_shorts) < target_count:
                 needed = target_count - len(editorial_shorts)
                 logger.warning(f"Only {len(editorial_shorts)}/{target_count} editorial shorts available. Topping up {needed} fallback shorts.")
-                fallback_shorts = self._generate_fallback_shorts(video_duration, existing=editorial_shorts, needed=needed, source_path=source_path)
+                fallback_shorts = self._generate_fallback_shorts(
+                    video_duration,
+                    existing=editorial_shorts,
+                    needed=needed,
+                    source_path=source_path,
+                    framing_mode=framing_mode,
+                )
                 editorial_shorts.extend(fallback_shorts)
 
             # ═════════════════════════════════════════════════════════════════
@@ -307,7 +361,8 @@ class Orchestrator:
                 "spatial_events": spatial_data,
                 "scene_changes": scene_data,
                 "transcript_beats": transcript_beats,
-                "content_profile": os.getenv("AETHER_CONTENT_PROFILE", "GENERAL_VIDEO"),
+                "content_profile": content_profile,
+                "framing_mode": framing_mode,
             }
 
             # Durable artifact persistence: write Phase 1 & 2 outputs so downstream re-renders never lose data
@@ -400,7 +455,8 @@ class Orchestrator:
     def _generate_fallback_shorts(self, video_duration: float,
                                   existing: Optional[List[Dict[str, Any]]] = None,
                                   needed: int = 4,
-                                  source_path: Optional[str] = None) -> List[Dict[str, Any]]:
+                                  source_path: Optional[str] = None,
+                                  framing_mode: str = "SMART_PORTRAIT_PAN") -> List[Dict[str, Any]]:
         """Generates fallback editorial shorts to guarantee at least `needed` shorts (30.0s-60.0s each),
         strictly avoiding previously extracted intervals for multi-batch continuity.
         """
@@ -452,7 +508,7 @@ class Orchestrator:
                     "end_time_seconds": round(s_end, 2),
                     "title": f"Fallback Short {len(existing) + len(shorts) + 1}",
                     "reasoning": "Auto-generated balanced fallback narrative segment",
-                    "framing_mode": "SMART_PORTRAIT_PAN",
+                    "framing_mode": framing_mode,
                 })
 
         logger.info(f"Generated {len(shorts)} fallback shorts (needed {needed})")

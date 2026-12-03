@@ -21,7 +21,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("AetherPublisherSpoke")
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = os.environ.get("AETHER_DATA_DIR") or os.path.join(BASE_DIR, "data")
 AUTH_DIR = os.path.join(DATA_DIR, "auth")
 HISTORY_FILE = os.path.join(DATA_DIR, "publication_history.json")
 TOKEN_FILE = os.path.join(AUTH_DIR, "youtube_token.json")
@@ -60,11 +60,16 @@ def record_publication(entry: Dict[str, Any]):
 
 
 def get_todays_upload_count() -> int:
-    """Calculates uploads dispatched in the past 24 hours."""
+    """Calculates live uploads dispatched in the past 24 hours (excludes dry-runs & errors)."""
     history = get_publication_history()
     now = time.time()
     cutoff = now - 86400.0
-    return sum(1 for h in history if h.get("timestamp", 0.0) >= cutoff)
+    return sum(
+        1 for h in history
+        if h.get("timestamp", 0.0) >= cutoff
+        and h.get("mode") != "dry_run"
+        and h.get("status") != "reconciliation_required"
+    )
 
 
 def calculate_next_scheduled_drop(base_time: Optional[datetime.datetime] = None) -> datetime.datetime:
@@ -384,6 +389,15 @@ def publish_short(video_path: str,
 
         youtube = build("youtube", "v3", credentials=creds)
 
+        status_payload = {
+            "privacyStatus": privacy_status,
+            "selfDeclaredMadeForKids": False,
+            "containsSyntheticMedia": True,
+        }
+        # YouTube Data API v3 rejects publishAt unless privacyStatus is "private"
+        if privacy_status == "private" and sched_iso:
+            status_payload["publishAt"] = sched_iso
+
         body = {
             "snippet": {
                 "title": seo["title"],
@@ -393,12 +407,7 @@ def publish_short(video_path: str,
                 "defaultLanguage": seo.get("default_language", "en"),
                 "defaultAudioLanguage": seo.get("default_audio_language", "en")
             },
-            "status": {
-                "privacyStatus": privacy_status,
-                "publishAt": sched_iso,
-                "selfDeclaredMadeForKids": False,
-                "containsSyntheticMedia": True
-            }
+            "status": status_payload,
         }
 
         media = MediaFileUpload(video_path, chunksize=1024 * 1024, resumable=True)

@@ -99,7 +99,11 @@ class ShortCandidate:
                  first_word_delay: Optional[float] = None,
                  payoff_snapped: bool = False,
                  beats: Optional[List[Any]] = None,
-                 content_profile: Optional[Any] = None):
+                 content_profile: Optional[Any] = None,
+                 segments: Optional[List[Tuple[float, float]]] = None,
+                 hook_headline: Optional[str] = None,
+                 hook_highlight_phrase: Optional[str] = None,
+                 context_punchline: Optional[str] = None):
         self.start_time_seconds = start_time_seconds
         self.duration_seconds = duration_seconds
         self.title = title
@@ -110,17 +114,34 @@ class ShortCandidate:
         self.payoff_snapped = payoff_snapped
         self.beats = beats or []
         self.content_profile = content_profile
+        self.segments = segments
+        self.hook_headline = hook_headline
+        self.hook_highlight_phrase = hook_highlight_phrase
+        self.context_punchline = context_punchline
+        self._end_time_override: Optional[float] = (
+            float(segments[-1][1]) if segments else None
+        )
 
     @property
     def end_time_seconds(self) -> float:
+        if self._end_time_override is not None:
+            return self._end_time_override
         return self.start_time_seconds + self.duration_seconds
+
+    @end_time_seconds.setter
+    def end_time_seconds(self, value: float) -> None:
+        self._end_time_override = float(value)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "start_time_seconds": round(self.start_time_seconds, 2),
             "duration_seconds": round(self.duration_seconds, 2),
             "end_time_seconds": round(self.end_time_seconds, 2),
+            "segments": self.segments,
             "title": self.title,
+            "hook_headline": self.hook_headline,
+            "hook_highlight_phrase": self.hook_highlight_phrase,
+            "context_punchline": self.context_punchline,
             "reasoning": self.reasoning,
             "framing_mode": self.framing_mode,
             "hook_window": self.hook_window,
@@ -495,32 +516,58 @@ class EditorialEngine:
 
     def extract_midpoint_keyframes(self, video_path: str,
                                    shots: List[ShotBoundary]) -> List[Dict[str, Any]]:
-        """Extracts exactly one downsampled JPEG at the geometric midpoint of each shot."""
+        """Extracts one downsampled JPEG at the geometric midpoint of each shot.
+
+        Attempts a batched multi-seek ffmpeg invocation when len(shots) > 1 to avoid
+        spawning dozens of sequential ffmpeg processes, falling back to per-shot seek
+        if any shot fails.
+        """
         if not shots or not os.path.exists(video_path):
             return []
 
         keyframes = []
+        scale_vf = (
+            f"scale={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+        )
         with tempfile.TemporaryDirectory(prefix="aether_kf_") as tmpdir:
+            if len(shots) > 1:
+                batch_cmd = ["ffmpeg", "-y"]
+                for idx, shot in enumerate(shots):
+                    batch_cmd.extend(["-ss", f"{shot.midpoint_s:.3f}", "-i", video_path])
+                for idx, _ in enumerate(shots):
+                    out_path = os.path.join(tmpdir, f"shot_{idx:04d}_mid.jpg")
+                    batch_cmd.extend([
+                        "-map", f"{idx}:v:0", "-vframes", "1",
+                        "-vf", scale_vf, "-q:v", "5", out_path,
+                    ])
+                try:
+                    subprocess.run(
+                        batch_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        check=True, timeout=max(15, len(shots) * 3)
+                    )
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                    logger.debug("Batched keyframe extraction failed; falling back to per-shot seek.")
+
             for idx, shot in enumerate(shots):
                 mid = shot.midpoint_s
                 out_path = os.path.join(tmpdir, f"shot_{idx:04d}_mid.jpg")
-
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-ss", f"{mid:.3f}",
-                    "-i", video_path,
-                    "-vframes", "1",
-                    "-vf", f"scale={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:force_original_aspect_ratio=decrease,pad={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2",
-                    "-q:v", "5",
-                    out_path
-                ]
-
-                try:
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   check=True, timeout=10)
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    logger.warning(f"Failed to extract keyframe at {mid:.2f}s for shot {idx}")
-                    continue
+                if not os.path.exists(out_path):
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-ss", f"{mid:.3f}",
+                        "-i", video_path,
+                        "-vframes", "1",
+                        "-vf", scale_vf,
+                        "-q:v", "5",
+                        out_path
+                    ]
+                    try:
+                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       check=True, timeout=10)
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        logger.warning(f"Failed to extract keyframe at {mid:.2f}s for shot {idx}")
+                        continue
 
                 if os.path.exists(out_path):
                     with open(out_path, "rb") as f:
@@ -599,7 +646,8 @@ class EditorialEngine:
                                  transcript_words: List[Any],
                                  video_duration: float,
                                  transcript_budget_chars: Optional[int] = None,
-                                 content_profile: Optional[UniversalContentProfile] = None) -> List[Dict[str, Any]]:
+                                 content_profile: Optional[UniversalContentProfile] = None,
+                                 heatmap_peaks: Optional[List[Tuple[float, float, float]]] = None) -> List[Dict[str, Any]]:
         """Builds an interleaved vision-language prompt for vLLM.
 
         The transcript is compacted so that text + image tokens + the reserved
@@ -697,6 +745,24 @@ class EditorialEngine:
                 }
             })
 
+        # Retention-learned few-shot guidance + optional YouTube heatmap peaks (compact to preserve transcript budget)
+        retention_guidance = ""
+        try:
+            from wsl2_gpu.retention_learner import get_few_shot_editorial_guidance
+            raw_guidance = get_few_shot_editorial_guidance()
+            if raw_guidance:
+                # Keep a compact 2-line digest so we do not starve the 3k-token transcript budget
+                compact_lines = [ln.strip() for ln in raw_guidance.splitlines() if ln.strip().startswith(("Example ", "High-Converting"))]
+                if compact_lines:
+                    retention_guidance = "\nLEARNED RETENTION HINTS:\n" + "\n".join(compact_lines[:2])[:220] + "\n"
+        except Exception:
+            pass
+
+        heatmap_guidance = ""
+        if heatmap_peaks:
+            peaks_str = ", ".join(f"[{ps:.1f}s-{pe:.1f}s score={pv:.2f}]" for ps, pe, pv in heatmap_peaks[:5])
+            heatmap_guidance = f"\nAUDIENCE REPLAY HEATMAP PEAKS (prioritize if narrative aligns): {peaks_str}\n"
+
         # Response format instructions
         content_blocks.append({
             "type": "text",
@@ -722,6 +788,7 @@ class EditorialEngine:
                 '- Pattern 2 (Action / POV Hook): hook_headline="POV: Koenigsegg invented the legal money shift 💀", hook_highlight_phrase="the legal money shift 💀", framing_mode="CINEMATIC_3ZONE_916"\n'
                 '- Pattern 3 (Series / Comedy Climax): hook_headline="Catch-22: Milo\'s Olive Oil Scheme", context_punchline="one bite completely blows Kathcart\'s mind", framing_mode="CINEMATIC_3ZONE_916"\n'
                 '- Pattern 4 (Character Reaction Close-up): hook_headline="*SURPRISED HOW HE GOT HERE*", framing_mode="SQUARE_REACTION_11"\n'
+                f"{retention_guidance}{heatmap_guidance}"
             )
         })
 
@@ -792,6 +859,7 @@ class EditorialEngine:
                     context_punchline=str(item.get("context_punchline", "")),
                     reasoning=str(item.get("reasoning", "")),
                     framing_mode=mode,
+                    segments=item.get("segments"),
                 ))
 
             logger.info(f"Parsed {len(candidates)} candidate shorts from VLM response")
@@ -1476,8 +1544,30 @@ class EditorialEngine:
                 keyframes = selected_pool
             logger.info(f"Selected {len(keyframes)} keyframes for multimodal editorial prompt")
 
-        # Step 3: Build interleaved prompt
-        messages = self.build_interleaved_prompt(keyframes, transcript_words, video_duration, content_profile=content_profile)
+        # Step 3: Build interleaved prompt (with optional YouTube heatmap peaks from .info.json)
+        heatmap_peaks = None
+        info_path = os.path.splitext(video_path)[0] + ".info.json"
+        if os.path.exists(info_path):
+            try:
+                with open(info_path, "r", encoding="utf-8") as hf:
+                    info_meta = json.load(hf)
+                if info_meta.get("source_url"):
+                    from wsl2_gpu.trending_spoke import extract_youtube_heatmap, find_top_heatmap_peak
+                    hm = extract_youtube_heatmap(info_meta["source_url"])
+                    if hm:
+                        peak = find_top_heatmap_peak(hm)
+                        if peak:
+                            heatmap_peaks = [peak]
+            except Exception:
+                pass
+
+        messages = self.build_interleaved_prompt(
+            keyframes,
+            transcript_words,
+            video_duration,
+            content_profile=content_profile,
+            heatmap_peaks=heatmap_peaks,
+        )
 
         # Step 4: Call vLLM
         try:

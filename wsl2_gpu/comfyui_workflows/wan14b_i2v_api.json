@@ -1,0 +1,129 @@
+{
+  "1": {
+    "class_type": "WanVideoModelLoader",
+    "inputs": {
+      "model": "Wan2_1-I2V-14B-720P_fp8_e4m3fn.safetensors",
+      "base_precision": "bf16",
+      "quantization": "fp8_e4m3fn",
+      "load_device": "offload_device",
+      "block_swap_args": ["12", 0]
+    }
+  },
+  "12": {
+    "class_type": "WanVideoBlockSwap",
+    "inputs": {
+      "blocks_to_swap": 32,
+      "offload_img_emb": true,
+      "offload_txt_emb": true,
+      "use_non_blocking": false,
+      "vace_blocks_to_swap": 0,
+      "prefetch_blocks": 0,
+      "block_swap_debug": false
+    }
+  },
+  "2": {
+    "class_type": "LoadWanVideoT5TextEncoder",
+    "inputs": {
+      "model_name": "umt5-xxl-enc-fp8_e4m3fn.safetensors",
+      "precision": "bf16",
+      "quantization": "fp8_e4m3fn",
+      "load_device": "offload_device"
+    }
+  },
+  "3": {
+    "class_type": "WanVideoVAELoader",
+    "inputs": {
+      "model_name": "Wan2_1_VAE_bf16.safetensors",
+      "precision": "bf16"
+    }
+  },
+  "4": {
+    "class_type": "CLIPVisionLoader",
+    "inputs": {
+      "clip_name": "clip_vision_h.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "WanVideoTextEncode",
+    "inputs": {
+      "positive_prompt": "Cinematic retro cyberpunk courier, rain slicked Neo-Tokyo streets, neon reflections, 24fps",
+      "negative_prompt": "blurry, distorted, low quality, morphing faces, subtitles, watermark",
+      "t5": ["2", 0],
+      "force_offload": true,
+      "device": "gpu"
+    }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "initial_anchor.png"
+    }
+  },
+  "7": {
+    "class_type": "WanVideoClipVisionEncode",
+    "inputs": {
+      "clip_vision": ["4", 0],
+      "image_1": ["6", 0],
+      "strength_1": 1.0,
+      "strength_2": 1.0,
+      "crop": "center",
+      "combine_embeds": "average",
+      "force_offload": true
+    }
+  },
+  "8": {
+    "class_type": "WanVideoImageToVideoEncode",
+    "inputs": {
+      "width": 720,
+      "height": 1280,
+      "num_frames": 81,
+      "noise_aug_strength": 0.0,
+      "start_latent_strength": 1.0,
+      "end_latent_strength": 1.0,
+      "force_offload": true,
+      "vae": ["3", 0],
+      "clip_embeds": ["7", 0],
+      "start_image": ["6", 0],
+      "tiled_vae": true
+    }
+  },
+  "9": {
+    "class_type": "WanVideoSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "text_embeds": ["5", 0],
+      "image_embeds": ["8", 0],
+      "steps": 4,
+      "cfg": 5.0,
+      "shift": 5.0,
+      "seed": 42001,
+      "force_offload": true,
+      "scheduler": "unipc",
+      "riflex_freq_index": 0
+    }
+  },
+  "10": {
+    "class_type": "WanVideoDecode",
+    "inputs": {
+      "vae": ["3", 0],
+      "samples": ["9", 0],
+      "enable_vae_tiling": true,
+      "tile_x": 272,
+      "tile_y": 272,
+      "tile_stride_x": 144,
+      "tile_stride_y": 128
+    }
+  },
+  "11": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["10", 0],
+      "frame_rate": 30,
+      "loop_count": 0,
+      "filename_prefix": "Wan14B_scene",
+      "format": "video/h264-mp4",
+      "pingpong": false,
+      "save_output": true
+    }
+  }
+}

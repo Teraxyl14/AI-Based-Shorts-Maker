@@ -12,9 +12,10 @@ from ipc_bridge import push_transcript_to_redis
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════
 
-# Use the absolute path to the M: drive where we exported the model
-MODEL_PATH = Path("M:/ProjectAether/wsl2_gpu/models/whisper-base-int4-ov")
-DEVICE = "CPU"           
+# Resolve path relative to repository root (override with AETHER_NPU_MODEL_PATH)
+_DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent / "wsl2_gpu" / "models" / "whisper-base-int4-ov"
+MODEL_PATH = Path(os.getenv("AETHER_NPU_MODEL_PATH", str(_DEFAULT_MODEL_PATH)))
+DEVICE = os.getenv("AETHER_NPU_DEVICE", "NPU")
 SAMPLE_RATE = 16000      
 CHUNK_DURATION = 30      
 CHUNK_OVERLAP = 2        
@@ -52,14 +53,25 @@ def load_npu_whisper_pipeline() -> ov_genai.WhisperPipeline:
     # tensor required for word-level attention masking during initialization.
     ov_config["word_timestamps"] = True
     
-    # 2. Initialize the pipeline with the config unpacked
-    pipe = ov_genai.WhisperPipeline(
-        str(MODEL_PATH),
-        DEVICE,
-        **ov_config
-    )
-    
-    logger.success(f"[NPU] Whisper pipeline loaded on {DEVICE}")
+    # 2. Initialize the pipeline with NPU -> CPU fallback
+    try:
+        pipe = ov_genai.WhisperPipeline(
+            str(MODEL_PATH),
+            DEVICE,
+            **ov_config
+        )
+        logger.success(f"[NPU] Whisper pipeline loaded on {DEVICE}")
+    except Exception as e:
+        if DEVICE != "CPU":
+            logger.warning(f"[NPU] Failed on {DEVICE} ({e}); falling back to CPU.")
+            pipe = ov_genai.WhisperPipeline(
+                str(MODEL_PATH),
+                "CPU",
+                **ov_config
+            )
+            logger.success("[NPU] Whisper pipeline loaded on CPU fallback")
+        else:
+            raise
     return pipe
 
 def transcribe_chunked_with_word_timestamps(

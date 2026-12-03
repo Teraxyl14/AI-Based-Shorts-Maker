@@ -410,6 +410,7 @@ class SubtitleCompositor:
         self._font = None
         self._font_active = None
         self._word_textures: Dict[str, np.ndarray] = {}  # word -> RGBA numpy array (normal variant)
+        self._strip_gpu_cache: Dict[Tuple[Any, ...], torch.Tensor] = {}
         self._word_starts: List[float] = []
         self._word_ends: List[float] = []
         self._words: List[Any] = []
@@ -447,6 +448,7 @@ class SubtitleCompositor:
         self._word_starts = [_get_word_start(w) for w in words]
         self._word_ends = [_get_word_end(w) for w in words]
         self._word_textures.clear()
+        self._strip_gpu_cache.clear()
 
         self._load_font()
 
@@ -699,16 +701,16 @@ class SubtitleCompositor:
         if target_h == 0:
             target_h = h
 
-        # Build subtitle strip for current timestamp
-        strip = self._build_subtitle_strip(timestamp, target_w, target_h)
-        if strip is None and getattr(self, "_word_starts", None) and len(self._word_starts) > 0:
+        # Build or retrieve GPU-cached premultiplied subtitle strip for current timestamp
+        strip_tensor = self._get_or_build_gpu_strip(timestamp, target_w, target_h)
+        if strip_tensor is None and getattr(self, "_word_starts", None) and len(self._word_starts) > 0:
             w_first = self._word_starts[0]
             if w_first > 10.0 and timestamp < w_first - 5.0:
-                strip = self._build_subtitle_strip(timestamp + w_first, target_w, target_h)
-        if strip is None:
+                strip_tensor = self._get_or_build_gpu_strip(timestamp + w_first, target_w, target_h)
+        if strip_tensor is None:
             return frame
 
-        strip_h, strip_w = strip.shape[:2]
+        strip_h, strip_w = strip_tensor.shape[:2]
 
         # Determine vertical placement with strict safe zone bounds
         y_min_safe = int(round(SAFE_ZONE_MIN_RATIO * target_h))  # 1152 on 1920
@@ -724,17 +726,6 @@ class SubtitleCompositor:
         y_start = max(y_min_safe, min(y_ideal, y_max_safe - strip_h))
         y_start = max(0, min(y_start, target_h - strip_h))
         x_start = max(0, (target_w - strip_w) // 2)
-
-        # Convert strip to premultiplied float32 tensor on GPU
-        # Explicit zero_() before write — guarantees no stale data on CUDA stream
-        strip_tensor = torch.zeros((strip_h, strip_w, 4), dtype=torch.float32, device=self._device)
-        strip_tensor.zero_()
-
-        strip_float = torch.from_numpy(strip.astype(np.float32) / 255.0).to(self._device)
-
-        # Pre-multiply glyph textures: R' = R*A, G' = G*A, B' = B*A
-        strip_premul = self._premultiply_tensor(strip_float)
-        strip_tensor.copy_(strip_premul)
 
         text_rgb = strip_tensor[:, :, :3]
         text_alpha = strip_tensor[:, :, 3:4]
@@ -767,6 +758,39 @@ class SubtitleCompositor:
                 frame[0, y_start:y_end, x_start:x_end, :] = blended
 
         return frame
+
+    def _get_or_build_gpu_strip(self, timestamp: float, target_w: int, target_h: int) -> Optional[torch.Tensor]:
+        """Returns a GPU-resident premultiplied RGBA strip, caching steady-state frames."""
+        if not self._words or not self._chunks:
+            return None
+        idx = bisect.bisect_right(self._word_starts, timestamp) - 1
+        if idx < 0 or idx >= len(self._words):
+            return None
+        active_word = self._words[idx]
+        active_w_end = _get_word_end(active_word)
+        if timestamp > active_w_end + 0.3:
+            return None
+
+        active_w_start = _get_word_start(active_word)
+        is_speaking = active_w_start <= timestamp <= active_w_end
+        elapsed = max(0.0, timestamp - active_w_start) if is_speaking else -1.0
+        anim_bucket = -1 if not is_speaking else (999 if elapsed >= 0.35 else int(round(elapsed * 30.0)))
+        cache_key = (idx, anim_bucket, target_w, target_h, str(self._device))
+
+        cached = self._strip_gpu_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        strip = self._build_subtitle_strip(timestamp, target_w, target_h)
+        if strip is None:
+            return None
+
+        strip_float = torch.from_numpy(strip.astype(np.float32) / 255.0).to(self._device)
+        strip_premul = self._premultiply_tensor(strip_float)
+        if len(self._strip_gpu_cache) > 256:
+            self._strip_gpu_cache.clear()
+        self._strip_gpu_cache[cache_key] = strip_premul
+        return strip_premul
 
     # ─── 3-Zone Cinema-Vertical Banner Compositor (Gold-Standard Viral Layout) ─
 

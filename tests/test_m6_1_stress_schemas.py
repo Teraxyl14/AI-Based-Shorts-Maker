@@ -357,10 +357,12 @@ class TestCutLayoutModeAdversarial:
 
         # set(CutLayoutMode) succeeds and collapses aliases to canonical modes
         mode_set = set(CutLayoutMode)
-        assert len(mode_set) == 3
+        assert len(mode_set) == 5
         assert CutLayoutMode.FULL_FRAME_SPEAKER_TIGHT in mode_set
         assert CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP in mode_set
         assert CutLayoutMode.DUAL_PANE_SPLIT_SCREEN in mode_set
+        assert CutLayoutMode.CINEMATIC_3ZONE_916 in mode_set
+        assert CutLayoutMode.SQUARE_REACTION_11 in mode_set
 
         # Dict key lookups work across aliases
         mapping = {

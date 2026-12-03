@@ -234,7 +234,7 @@ class TranscriptionSpoke:
             from faster_whisper import WhisperModel
             import torch
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            compute_type = "float16" if device == "cuda" else "int8"
+            compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8_float16") if device == "cuda" else "int8"
             model_id = os.getenv("WHISPER_MODEL", "large-v3-turbo")
             try:
                 self.whisper_model = WhisperModel(model_id, device=device, compute_type=compute_type, download_root="/data/models")
@@ -383,7 +383,7 @@ class TranscriptionSpoke:
 
     def _get_initial_prompt(self, target_lang: Optional[str] = None, is_indic_comedy: bool = False) -> str:
         """Returns bilingual Hinglish domain anchoring prompt to preserve native Devanagari and Latin loanwords."""
-        if target_lang == "hi" or (target_lang is None and is_indic_comedy):
+        if target_lang in ("hi", "hinglish") or (target_lang is None and is_indic_comedy):
             return (
                 "नमस्ते! The following audio is Hindi, English, and Hinglish dialogue or stand-up comedy. "
                 "Transcribe verbatim in natural Devanagari script for Hindi words and Latin script for English loanwords without translating."
@@ -399,21 +399,20 @@ class TranscriptionSpoke:
                               language: Optional[str] = None,
                               return_result: bool = False) -> Union[List[WordTimestamp], AudioTranscriptionResult]:
         """Performs Viterbi-aligned transcription and speaker diarization.
-        Supports native autodetect as well as explicit language overrides ('hi', 'en', etc.)
+        Supports native autodetect as well as explicit language overrides ('hi', 'en', 'es', 'fr', etc.)
         from studio configuration.
         """
         assert task == "transcribe", f"STRICTLY FORBID task='{task}', must be 'transcribe'"
         # When language is None: Whisper native language classifier autodetects
-        allowed_languages = (None, "auto", "hi", "en", "hinglish")
-        if language is not None and str(language).strip().lower() not in allowed_languages:
-            assert language is None, f"Strictly enforce language=None for autodetect, got '{language}'"
-
-        # Normalize language parameter: 'auto' maps to None for Whisper native classification
-        target_lang = None if (language in (None, "auto")) else str(language).strip().lower()
+        raw_lang = None if (language is None or str(language).strip().lower() in ("", "auto")) else str(language).strip().lower()
+        target_lang = "hi" if raw_lang == "hinglish" else raw_lang
 
         # Check filename/path hints for Indian/Hinglish content (e.g. stand-up comedy)
         fname_lower = os.path.basename(video_path).lower()
-        is_indic_comedy = any(k in fname_lower for k in ("ravi", "gupta", "standup", "stand-up", "comedy", "hindi", "hinglish", "indian"))
+        is_indic_comedy = (
+            raw_lang == "hinglish"
+            or any(k in fname_lower for k in ("ravi", "gupta", "standup", "stand-up", "comedy", "hindi", "hinglish", "indian"))
+        )
 
         # 1. Pre-load model/backend
         await asyncio.to_thread(self.load_transcriber)

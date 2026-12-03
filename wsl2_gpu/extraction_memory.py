@@ -21,7 +21,14 @@ SAFETY_BUFFER_SECONDS = 3.0  # Buffer around previously extracted clips to avoid
 
 
 def compute_video_hash(video_path: str) -> str:
-    """Computes a consistent MD5 hash identifier for the source video path."""
+    """Computes a cross-OS consistent MD5 hash identifier for the source video."""
+    norm_path = os.path.normpath(video_path).replace("\\", "/")
+    basename = os.path.basename(norm_path) or norm_path
+    return hashlib.md5(basename.encode("utf-8")).hexdigest()
+
+
+def _legacy_compute_video_hash(video_path: str) -> str:
+    """Legacy full-path hash for backward compatibility with older ledger records."""
     norm_path = os.path.normpath(video_path).replace("\\", "/")
     return hashlib.md5(norm_path.encode("utf-8")).hexdigest()
 
@@ -65,7 +72,9 @@ def get_excluded_intervals(video_path: str,
     """
     v_hash = compute_video_hash(video_path)
     ledger = load_extraction_ledger()
-    video_record = ledger.get(v_hash, {})
+    video_record = ledger.get(v_hash)
+    if video_record is None:
+        video_record = ledger.get(_legacy_compute_video_hash(video_path), {})
     raw_intervals = video_record.get("extracted_intervals", [])
 
     buffered = []
@@ -148,6 +157,11 @@ def get_video_extraction_summary(video_path: str) -> Dict[str, Any]:
     v_hash = compute_video_hash(video_path)
     ledger = load_extraction_ledger()
     rec = ledger.get(v_hash, None)
+    if rec is None:
+        legacy_hash = _legacy_compute_video_hash(video_path)
+        rec = ledger.get(legacy_hash, None)
+        if rec is not None:
+            v_hash = legacy_hash
 
     if not rec:
         return {

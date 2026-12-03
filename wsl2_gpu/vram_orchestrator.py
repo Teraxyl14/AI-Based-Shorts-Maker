@@ -323,7 +323,8 @@ class SubprocessPhaseRunner:
         self._history: List[Dict[str, Any]] = []
 
     def run_phase(self, target_func, args: tuple,
-                  timeout: float = 1800.0) -> Any:
+                  timeout: float = 1800.0,
+                  kwargs: Optional[Dict[str, Any]] = None) -> Any:
         """Runs a phase function in an isolated subprocess.
 
         Args:
@@ -356,6 +357,7 @@ class SubprocessPhaseRunner:
         proc = self._ctx.Process(
             target=target_func,
             args=(*args, child_conn),
+            kwargs=kwargs or {},
             name=f"aether-{self.phase_name}"
         )
         try:
@@ -453,6 +455,10 @@ class SubprocessPhaseRunner:
     def history(self) -> List[Dict[str, Any]]:
         return list(self._history)
 
+    def reset_history(self) -> None:
+        """Clears accumulated phase telemetry between jobs."""
+        self._history.clear()
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # PHASE WORKER FUNCTIONS (run in spawned child processes)
@@ -520,7 +526,11 @@ _run_phase1_asr_worker = run_phase1_asr_worker
 
 
 def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
-                                     nats_url: str, result_pipe):
+                                     nats_url: str, result_pipe,
+                                     target_shorts_count: Optional[int] = None,
+                                     content_profile: Optional[str] = None,
+                                     vlm_persona: Optional[str] = None,
+                                     framing_mode: Optional[str] = None):
     """Phase 2 Worker: Vision + Editorial Engine (~8.5GB peak VRAM).
 
     Runs GPU scene detection, YOLO pose tracking, and VLM editorial selection.
@@ -528,6 +538,15 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
     import sys
     import os
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+    if target_shorts_count is not None:
+        os.environ["AETHER_TARGET_SHORTS"] = str(target_shorts_count)
+    if content_profile:
+        os.environ["AETHER_CONTENT_PROFILE"] = str(content_profile)
+    if vlm_persona:
+        os.environ["AETHER_VLM_PERSONA"] = str(vlm_persona)
+    if framing_mode:
+        os.environ["AETHER_FRAMING_MODE"] = str(framing_mode)
 
     logger_w = logging.getLogger("Phase2-VLM-Worker")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -545,9 +564,25 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
         vision_spoke._load_models()
         duration, fps, width, height = vision_spoke._get_video_info(video_path)
 
-        logger_w.info(f"Running GPU scene detection + pose tracking ({duration:.1f}s video)...")
-        scene_changes = vision_spoke.detect_scene_changes(video_path, duration, fps)
-        spatial_events = vision_spoke.detect_spatial_events(video_path, duration, fps)
+        logger_w.info(f"Running single-pass GPU scene detection + pose tracking ({duration:.1f}s video)...")
+        resolved_profile = content_profile or os.getenv("AETHER_CONTENT_PROFILE")
+        if not resolved_profile or str(resolved_profile).upper() == "AUTO":
+            try:
+                from wsl2_gpu.editorial_engine import classify_video_profile
+                resolved_profile = classify_video_profile(
+                    transcript_words=words_data,
+                    source_path=video_path,
+                    video_duration=duration,
+                ).value
+            except Exception:
+                pass
+        if hasattr(vision_spoke, "analyze_video_single_pass"):
+            scene_changes, spatial_events = vision_spoke.analyze_video_single_pass(
+                video_path, duration, fps, content_profile=resolved_profile
+            )
+        else:
+            scene_changes = vision_spoke.detect_scene_changes(video_path, duration, fps)
+            spatial_events = vision_spoke.detect_spatial_events(video_path, duration, fps)
 
         # Serialize scene changes and spatial events
         scene_data = [sc.model_dump() if hasattr(sc, 'model_dump') else sc for sc in scene_changes]
@@ -587,14 +622,19 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
             s_beats = []
             if hasattr(s, "beats") and s.beats:
                 s_beats = [b.model_dump() if hasattr(b, "model_dump") else b for b in s.beats]
+            s_profile = getattr(s, "content_profile", None)
             shorts_data.append({
                 "start_time_seconds": s.start_time_seconds,
                 "duration_seconds": s.duration_seconds,
                 "end_time_seconds": s.end_time_seconds,
                 "segments": getattr(s, "segments", None),
                 "title": s.title,
+                "hook_headline": getattr(s, "hook_headline", None),
+                "hook_highlight_phrase": getattr(s, "hook_highlight_phrase", None),
+                "context_punchline": getattr(s, "context_punchline", None),
+                "content_profile": s_profile.value if hasattr(s_profile, "value") else s_profile,
                 "reasoning": s.reasoning,
-                "framing_mode": s.framing_mode,
+                "framing_mode": os.getenv("AETHER_FRAMING_MODE") or s.framing_mode,
                 "beats": s_beats,
             })
 

@@ -59,7 +59,14 @@ class IngestHandler(FileSystemEventHandler):
         self.published_files: set = set()  # Dedup guard
 
     def _is_video(self, filepath: str) -> bool:
-        ext = os.path.splitext(filepath)[1].lower()
+        norm = filepath.replace("\\", "/")
+        parts = norm.split("/")
+        if "_staging" in parts:
+            return False
+        base = parts[-1]
+        if base.startswith(".") or base.endswith((".part", ".tmp", ".crdownload")):
+            return False
+        ext = os.path.splitext(base)[1].lower()
         return ext in ALLOWED_EXTENSIONS
 
     # ── Primary: IN_CLOSE_WRITE (inotify mode) ──────────────────────────────
@@ -168,7 +175,12 @@ class IngestHandler(FileSystemEventHandler):
             }
 
             logger.info(f"Publishing ingest event to NATS for {filepath}...")
-            ack = await self.js.publish(VIDEO_INGEST, json.dumps(payload).encode("utf-8"))
+            msg_id = f"ingest:{os.path.basename(filepath)}:{stat.st_size}:{int(stat.st_mtime)}"
+            ack = await self.js.publish(
+                VIDEO_INGEST,
+                json.dumps(payload).encode("utf-8"),
+                headers={"Nats-Msg-Id": msg_id},
+            )
             logger.info(f"NATS Publish Success: stream={ack.stream}, sequence={ack.seq}")
         except Exception as e:
             logger.error(f"Failed to publish ingest event for {filepath}: {str(e)}", exc_info=True)

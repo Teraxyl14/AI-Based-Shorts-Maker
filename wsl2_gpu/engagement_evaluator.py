@@ -942,5 +942,7 @@ class EngagementEvaluator:
             "FULL_FRAME_SPEAKER_TIGHT": CutLayoutMode.FULL_FRAME_SPEAKER_TIGHT,
             "FULL_FRAME_TOPIC_CLOSEUP": CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP,
             "DUAL_PANE_SPLIT_SCREEN": CutLayoutMode.DUAL_PANE_SPLIT_SCREEN,
+            "CINEMATIC_3ZONE_916": CutLayoutMode.CINEMATIC_3ZONE_916,
+            "SQUARE_REACTION_11": CutLayoutMode.SQUARE_REACTION_11,
         }
         return alias_map.get(raw_str, CutLayoutMode.FULL_FRAME_SPEAKER_TIGHT)

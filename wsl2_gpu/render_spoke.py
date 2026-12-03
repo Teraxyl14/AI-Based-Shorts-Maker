@@ -45,27 +45,40 @@ RING_BUFFER_SIZE = 8  # Pre-allocated frame slots in the ring buffer
 def render_smart_portrait_pan(frame: torch.Tensor, cx_norm: float,
                               target_w: int = 1080, target_h: int = 1920,
                               face_bbox: Optional[Tuple[float, float, float, float]] = None,
-                              target_bbox: Optional[Tuple[float, float, float, float]] = None) -> torch.Tensor:
+                              target_bbox: Optional[Tuple[float, float, float, float]] = None,
+                              w_crop_norm: Optional[float] = None,
+                              h_crop_norm: Optional[float] = None,
+                              cy_norm: Optional[float] = None) -> torch.Tensor:
     """MODE 1 — SMART_PORTRAIT_PAN (Full-Bleed 9:16 Vertical Crop):
     - Completely full-bleed vertical 9:16 composition (1080x1920 canvas).
     - Zero letterbox bars, zero pillarbox bars, zero artificial background blur.
     - Centers horizontally on cx_norm (guided by global 2D OSQP trajectory).
-    - If active face or held product coordinates indicate vertical shift, pans smoothly
-      within source frame boundaries without ever shrinking or introducing borders.
+    - Supports hook zoom punch-in via w_crop_norm / h_crop_norm when < 1.0.
     """
     B, C, src_h, src_w = frame.shape
 
-    crop_h = float(src_h)
-    crop_w = float(src_h) * (float(target_w) / float(target_h))
+    base_crop_h = float(src_h)
+    base_crop_w = float(src_h) * (float(target_w) / float(target_h))
 
-    # Horizontal crop placement based on smooth POI trajectory
+    if w_crop_norm is not None and h_crop_norm is not None and 0.1 <= w_crop_norm <= 1.0 and 0.1 <= h_crop_norm <= 1.0:
+        crop_w = min(float(src_w), max(16.0, w_crop_norm * float(src_w)))
+        crop_h = min(float(src_h), max(16.0, crop_w * (float(target_h) / float(target_w))))
+    else:
+        crop_w = min(float(src_w), base_crop_w)
+        crop_h = base_crop_h
+
+    # Horizontal & vertical crop placement based on smooth POI trajectory
     x_center = cx_norm * float(src_w)
-    x0_val = x_center - (crop_w / 2.0)
-    x0 = max(0, min(int(src_w - crop_w), int(round(x0_val))))
-    x1 = int(round(x0 + crop_w))
+    x0 = max(0, min(int(round(float(src_w) - crop_w)), int(round(x_center - crop_w / 2.0))))
+    x1 = min(src_w, max(x0 + 1, int(round(x0 + crop_w))))
 
-    y0 = 0
-    y1 = src_h
+    if crop_h < float(src_h) - 1.0:
+        y_center = (cy_norm if cy_norm is not None else 0.5) * float(src_h)
+        y0 = max(0, min(int(round(float(src_h) - crop_h)), int(round(y_center - crop_h / 2.0))))
+        y1 = min(src_h, max(y0 + 1, int(round(y0 + crop_h))))
+    else:
+        y0 = 0
+        y1 = src_h
 
     cropped = frame[:, :, y0:y1, x0:x1]
     resized = torch.nn.functional.interpolate(
@@ -869,69 +882,87 @@ class ThreeThreadRenderPipeline:
             return success, output_path
 
     def _extract_stitched_audio(self, output_wav_path: str) -> bool:
-        """Extracts and concatenates the audio segments using zero-crossing alignment."""
+        """Extracts and concatenates only the required clip audio segments with bounded zero-crossing alignment."""
         try:
             segments = self.clip.segments
             if not segments:
                 raise ValueError("No segments found in clip manifest")
 
-            tmp_full_wav = output_wav_path.replace(".wav", "_full.wav")
-            cmd_extract = [
-                "ffmpeg", "-y", "-i", self.job.source_path,
-                "-vn", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "1",
-                tmp_full_wav
-            ]
-            logger.info(f"[Clip {self.idx}] Extracting full audio to: {tmp_full_wav}")
-            subprocess.run(cmd_extract, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
             import wave
 
-            with wave.open(tmp_full_wav, "rb") as wf:
-                framerate = wf.getframerate()
-                nframes = wf.getnframes()
-                audio_data = np.frombuffer(wf.readframes(nframes), dtype=np.int16)
+            framerate = 48000
+            target_fps = float(self.job.target_fps)
+            pad_s = 0.05  # 50ms pad around each segment for local zero-crossing search
+            max_zc_window = 480  # +/-10ms at 48kHz to guarantee <20ms cumulative A/V sync drift
 
             stitched_audio = []
-            target_fps = self.job.target_fps
-            
-            def find_zero_crossing(sample_idx, window=2000):
+            cumulative_drift_samples = 0
+
+            def find_zero_crossing(buf: np.ndarray, sample_idx: int, window: int = max_zc_window) -> int:
                 start_idx = max(0, sample_idx - window)
-                end_idx = min(len(audio_data)-1, sample_idx + window)
+                end_idx = min(len(buf) - 1, sample_idx + window)
                 if start_idx >= end_idx:
-                    return sample_idx
-                window_data = audio_data[start_idx:end_idx]
+                    return max(0, min(len(buf), sample_idx))
+                window_data = buf[start_idx:end_idx]
                 zero_crossings = np.where(np.diff(np.signbit(window_data)))[0]
                 if len(zero_crossings) == 0:
                     return sample_idx
-                closest = zero_crossings[np.argmin(np.abs(zero_crossings - window))]
-                return start_idx + closest
+                center_rel = sample_idx - start_idx
+                closest = zero_crossings[np.argmin(np.abs(zero_crossings - center_rel))]
+                return start_idx + int(closest)
 
-            for seg in segments:
+            for seg_idx, seg in enumerate(segments):
                 start_time = getattr(seg, "segment_start", 0.0) if hasattr(seg, "segment_start") else seg.get("segment_start", 0.0)
                 end_time = getattr(seg, "segment_end", 0.0) if hasattr(seg, "segment_end") else seg.get("segment_end", 0.0)
-                
-                start_frame = int(start_time * target_fps)
-                end_frame = int(end_time * target_fps)
-                start_sample = int(start_frame * (48000 / target_fps))
-                end_sample = int(end_frame * (48000 / target_fps))
-                
-                start_zc = find_zero_crossing(start_sample)
-                end_zc = find_zero_crossing(end_sample)
-                
-                stitched_audio.append(audio_data[start_zc:end_zc])
-            
+                seg_dur = max(0.0, float(end_time) - float(start_time))
+                if seg_dur <= 0.0:
+                    continue
+
+                seek_s = max(0.0, float(start_time) - pad_s)
+                pre_pad_s = float(start_time) - seek_s
+                extract_dur = seg_dur + pre_pad_s + pad_s
+                seg_wav = output_wav_path.replace(".wav", f"_seg_{seg_idx}.wav")
+
+                cmd_extract = [
+                    "ffmpeg", "-y",
+                    "-ss", f"{seek_s:.4f}",
+                    "-t", f"{extract_dur:.4f}",
+                    "-i", self.job.source_path,
+                    "-vn", "-acodec", "pcm_s16le", "-ar", str(framerate), "-ac", "1",
+                    seg_wav,
+                ]
+                subprocess.run(cmd_extract, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                with wave.open(seg_wav, "rb") as wf:
+                    framerate = wf.getframerate()
+                    nframes = wf.getnframes()
+                    seg_data = np.frombuffer(wf.readframes(nframes), dtype=np.int16)
+
+                if os.path.exists(seg_wav):
+                    os.remove(seg_wav)
+
+                expected_samples = int(round(seg_dur * framerate))
+                start_sample = int(round(pre_pad_s * framerate)) - cumulative_drift_samples
+                start_sample = max(0, min(len(seg_data) - 1, start_sample))
+                start_zc = find_zero_crossing(seg_data, start_sample)
+                target_end = min(len(seg_data), start_zc + expected_samples)
+                end_zc = find_zero_crossing(seg_data, target_end)
+                if end_zc <= start_zc:
+                    end_zc = min(len(seg_data), start_zc + expected_samples)
+
+                chunk = seg_data[start_zc:end_zc]
+                cumulative_drift_samples += (len(chunk) - expected_samples)
+                stitched_audio.append(chunk)
+
             final_audio = np.concatenate(stitched_audio) if stitched_audio else np.array([], dtype=np.int16)
-            
+
             with wave.open(output_wav_path, "wb") as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)
                 wf.setframerate(framerate)
                 wf.writeframes(final_audio.tobytes())
-                
-            if os.path.exists(tmp_full_wav):
-                os.remove(tmp_full_wav)
-                
-            logger.info(f"[Clip {self.idx}] Audio extracted and stitched successfully.")
+
+            logger.info(f"[Clip {self.idx}] Audio segment extraction and stitching complete (drift={cumulative_drift_samples} samples).")
             return True
         except Exception as e:
             logger.error(f"[Clip {self.idx}] Audio extraction/stitching failed: {e}")
@@ -1108,6 +1139,14 @@ class ThreeThreadRenderPipeline:
                         punchline=punchline_text, target_w=target_w
                     )
 
+            # Pre-allocate full-width neon retention scrubber gradient once per clip
+            full_cols = torch.linspace(0.0, 1.0, target_w, device=self.device, dtype=torch.float32)
+            full_grad_line = torch.stack([
+                (56.0 + (204.0 - 56.0) * full_cols).byte(),
+                (189.0 + (255.0 - 189.0) * full_cols).byte(),
+                (248.0 + (0.0 - 248.0) * full_cols).byte(),
+            ], dim=-1).unsqueeze(0).expand(3, -1, -1)
+
             while not self.stop_event.is_set():
                 try:
                     slot = self.decode_to_inference.get(timeout=0.2)
@@ -1208,15 +1247,27 @@ class ThreeThreadRenderPipeline:
                     current_target_bbox = p_bbox
 
                 # Self-Aware Universal Framing Hierarchy:
+                # Segment-level EngagementEvaluator modes (SPLIT_SCREEN, TOPIC_CLOSEUP, CANVAS_GRAPHIC_FIT)
+                # take precedence over job-level CINEMATIC_3ZONE_916 / SQUARE_REACTION_11 defaults.
                 job_framing = getattr(self.job, "framing_mode", None)
+                job_framing_str = str(getattr(job_framing, "value", job_framing) or "").upper().strip()
+                explicit_seg_override = bool(norm_layout and (
+                    "SPLIT" in norm_layout
+                    or "TOPIC" in norm_layout
+                    or "CLOSEUP" in norm_layout
+                    or "FOCAL_DISPLAY" in norm_layout
+                    or "CANVAS_GRAPHIC_FIT" in norm_layout
+                    or "CONTENT_FIT" in norm_layout
+                    or "UNCERTAINTY" in norm_layout
+                ))
                 is_3zone = (
-                    (norm_layout and ("3ZONE" in norm_layout or "CINEMATIC" in norm_layout or "CINEMATIC_3ZONE_916" in norm_layout)) or
-                    (job_framing and ("3ZONE" in str(job_framing).upper() or "CINEMATIC" in str(job_framing).upper() or "CINEMATIC_3ZONE_916" in str(job_framing).upper()))
+                    bool(norm_layout and ("3ZONE" in norm_layout or "CINEMATIC_3ZONE_916" in norm_layout))
+                    or (not explicit_seg_override and ("3ZONE" in job_framing_str or "CINEMATIC" in job_framing_str))
                 )
                 is_square = (
-                    (norm_layout and ("SQUARE" in norm_layout or "SQUARE_REACTION_11" in norm_layout or "REACTION_11" in norm_layout)) or
-                    (job_framing and ("SQUARE" in str(job_framing).upper() or "SQUARE_REACTION_11" in str(job_framing).upper() or "REACTION_11" in str(job_framing).upper())) or
                     (target_w == target_h)
+                    or bool(norm_layout and ("SQUARE" in norm_layout or "REACTION_11" in norm_layout))
+                    or (not explicit_seg_override and ("SQUARE" in job_framing_str or "REACTION_11" in job_framing_str))
                 )
 
                 # 0a. 3-Zone Cinema-Vertical Layout (Gold-Standard Viral Movie Mode)
@@ -1274,7 +1325,10 @@ class ThreeThreadRenderPipeline:
                             target_w=target_w,
                             target_h=target_h,
                             face_bbox=current_face_bbox,
-                            target_bbox=current_target_bbox
+                            target_bbox=current_target_bbox,
+                            w_crop_norm=w_crop_norm,
+                            h_crop_norm=h_crop_norm,
+                            cy_norm=cy_norm,
                         )
                     else:
                         rendered_tensor = render_full_frame_topic_closeup(
@@ -1294,7 +1348,10 @@ class ThreeThreadRenderPipeline:
                         target_w=target_w,
                         target_h=target_h,
                         face_bbox=current_face_bbox,
-                        target_bbox=current_target_bbox
+                        target_bbox=current_target_bbox,
+                        w_crop_norm=w_crop_norm,
+                        h_crop_norm=h_crop_norm,
+                        cy_norm=cy_norm,
                     )
                 # 5. Non-Screen Physical Object Close-up
                 elif norm_layout and ("TOPIC" in norm_layout or "CLOSEUP" in norm_layout or norm_layout in ("FULL_FRAME_TOPIC_CLOSEUP", "TOPIC_FOCAL")):
@@ -1315,7 +1372,10 @@ class ThreeThreadRenderPipeline:
                         target_w=target_w,
                         target_h=target_h,
                         face_bbox=current_face_bbox,
-                        target_bbox=current_target_bbox
+                        target_bbox=current_target_bbox,
+                        w_crop_norm=w_crop_norm,
+                        h_crop_norm=h_crop_norm,
+                        cy_norm=cy_norm,
                     )
                 # Subtitle Anchor: In 3-Zone mode, anchor subtitles in lower third of widescreen scene
                 if is_3zone:
@@ -1387,12 +1447,7 @@ class ThreeThreadRenderPipeline:
                     prog = min(1.0, max(0.0, stitched_time / clip_total_duration))
                     bar_w = min(target_w, max(0, int(round(target_w * prog))))
                     if bar_w > 0:
-                        cols = torch.linspace(0.0, 1.0, bar_w, device=self.device, dtype=torch.float32)
-                        r = (56.0 + (204.0 - 56.0) * cols).byte()
-                        g = (189.0 + (255.0 - 189.0) * cols).byte()
-                        b = (248.0 + (0.0 - 248.0) * cols).byte()
-                        grad_line = torch.stack([r, g, b], dim=-1).unsqueeze(0)
-                        processed_final[target_h-3:target_h, 0:bar_w, :] = grad_line.expand(3, -1, -1)
+                        processed_final[target_h-3:target_h, 0:bar_w, :] = full_grad_line[:, :bar_w, :]
 
                 # Write to target render slot
                 self.render_slots[slot].copy_(processed_final, non_blocking=True)

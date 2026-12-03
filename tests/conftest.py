@@ -26,6 +26,22 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_publisher_history(tmp_path, monkeypatch):
+    """Prevents pytest runs from mutating production data/publication_history.json."""
+    try:
+        import wsl2_gpu.publisher_spoke as pub
+        test_data = str(tmp_path / "aether_test_data")
+        test_auth = os.path.join(test_data, "auth")
+        monkeypatch.setattr(pub, "DATA_DIR", test_data)
+        monkeypatch.setattr(pub, "AUTH_DIR", test_auth)
+        monkeypatch.setattr(pub, "HISTORY_FILE", os.path.join(test_data, "publication_history.json"))
+        monkeypatch.setattr(pub, "TOKEN_FILE", os.path.join(test_auth, "youtube_token.json"))
+        monkeypatch.setattr(pub, "CLIENT_SECRETS_FILE", os.path.join(test_auth, "client_secrets.json"))
+    except Exception:
+        pass
+
+
 # ─── PATH RESOLUTION FIXTURES ────────────────────────────────────────────────
 
 @pytest.fixture(scope="session")

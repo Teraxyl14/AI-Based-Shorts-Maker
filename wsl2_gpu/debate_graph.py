@@ -157,7 +157,6 @@ class DebateGraph:
             ],
             "temperature": 0.4,
             "max_tokens": safe_max_tokens,
-            "expert_routing_strategy": "lfru"  # LFRU-based DMA expert swapping
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}

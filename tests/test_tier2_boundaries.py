@@ -109,12 +109,13 @@ class TestFeature1TranscriptionBoundaries:
         assert "STRICTLY FORBID" in str(exc_info.value)
 
     def test_tier2_f1_06_strict_language_none_assertion_rejection(self):
-        """F1.B6: Asserts calling transcribe_file with explicit language raises AssertionError."""
+        """F1.B6: Verifies transcribe_file supports multilingual UI language codes (e.g. 'es') and autodetect."""
         from wsl2_gpu.transcription_spoke import TranscriptionSpoke
         spoke = TranscriptionSpoke("nats://localhost:4222")
-        with pytest.raises(AssertionError) as exc_info:
-            asyncio.run(spoke.transcribe_file("dummy.mp4", language="es"))
-        assert "Strictly enforce language=None" in str(exc_info.value)
+        spoke.transcriber = "mock"
+        for lang in (None, "auto", "es", "fr", "hi", "en", "hinglish"):
+            res = asyncio.run(spoke.transcribe_file("dummy_nonexistent.mp4", language=lang))
+            assert isinstance(res, list)
 
 
 # ═════════════════════════════════════════════════════════════════════════════

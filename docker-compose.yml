@@ -23,6 +23,7 @@ services:
       - NCCL_P2P_DISABLE=1
       - HF_HOME=/models/huggingface
       - VLLM_ENGINE_ITERATION_TIMEOUT_S=300
+      - VLLM_SERVER_DEV_MODE=1
     ulimits:
       memlock: -1
       stack: 67108864
@@ -36,7 +37,10 @@ services:
       - --max-model-len
       - "3072"
       - --gpu-memory-utilization
-      - "0.45"
+      - "0.60"
+      - --cpu-offload-gb
+      - "4"
+      - --enable-sleep-mode
       - --max-num-seqs
       - "2"
       - --limit-mm-per-prompt
@@ -56,20 +60,40 @@ services:
     runtime: nvidia
     ipc: host
     shm_size: "8g"
+    ports:
+      - "8888:8888"
     environment:
       - NATS_URL=nats://nats:4222
       - VLLM_BRAIN_URL=http://vllm-brain:8000
-      - SPATIAL_TRACKER_MODEL=${SPATIAL_TRACKER_MODEL:-yolo26s-pose}
+      - COMFYUI_SERVER_ADDRESS=${COMFYUI_SERVER_ADDRESS:-host.docker.internal:8188}
+      - AETHER_DATA_DIR=/data
+      - SPATIAL_TRACKER_MODEL=${SPATIAL_TRACKER_MODEL:-yolo11s-pose}
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics
     volumes:
       - ./data:/data
       - ./shared:/app/shared
       - ./wsl2_gpu:/app/wsl2_gpu
+      - ./models:/app/models
       - models_cache:/data/models
       - /usr/lib/wsl/lib:/usr/lib/wsl/lib:ro
     depends_on:
       - nats
+    restart: unless-stopped
+
+  comfyui:
+    image: yanwk/comfyui-boot:cu124-slim
+    container_name: aether-comfyui
+    profiles:
+      - generative
+    runtime: nvidia
+    ipc: host
+    ports:
+      - "8188:8188"
+    volumes:
+      - ./models:/root/ComfyUI/models
+      - ./wsl2_gpu/comfyui_workflows:/root/ComfyUI/user/default/workflows
+      - ./data:/data
     restart: unless-stopped
 
 volumes:

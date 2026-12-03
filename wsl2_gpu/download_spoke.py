@@ -159,7 +159,8 @@ def purge_processed_source_video(source_path: str) -> bool:
         return False
 
     # Verify that at least 1 certified short exists for this video
-    video_hash = hashlib.md5(source_path.encode()).hexdigest()
+    from wsl2_gpu.extraction_memory import compute_video_hash
+    video_hash = compute_video_hash(source_path)
     shorts_dir = os.path.join(OUTPUT_SHORTS_DIR, video_hash)
     if not os.path.exists(shorts_dir) and os.path.exists(f"/data/output_shorts/{video_hash}"):
         shorts_dir = f"/data/output_shorts/{video_hash}"
