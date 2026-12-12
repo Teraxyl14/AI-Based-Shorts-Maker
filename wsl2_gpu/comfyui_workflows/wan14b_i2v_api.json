@@ -93,7 +93,7 @@
       "model": ["1", 0],
       "text_embeds": ["5", 0],
       "image_embeds": ["8", 0],
-      "steps": 4,
+      "steps": 24,
       "cfg": 5.0,
       "shift": 5.0,
       "seed": 42001,

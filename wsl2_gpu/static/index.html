@@ -582,14 +582,15 @@
               <span style="font-weight: 700; font-size: 13px;">🎬 Framing Engine:</span>
               <span style="font-size: 12px; color: var(--text-muted);">Layout engine for vertical shorts synthesis</span>
             </div>
-            <div style="display: flex; gap: 8px;">
-              <button class="btn" id="modeChip3Zone" style="border-color: var(--accent); color: var(--accent); font-weight: 700;" onclick="setFramingMode('CINEMATIC_3ZONE_916')">🎬 3-Zone Cinema 9:16</button>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button class="btn" id="modeChipAuto" style="border-color: var(--accent); color: var(--accent); font-weight: 700;" onclick="setFramingMode('AUTO')">🤖 Self-Aware Auto</button>
+              <button class="btn" id="modeChip3Zone" onclick="setFramingMode('CINEMATIC_3ZONE_916')">🎬 3-Zone Cinema 9:16</button>
               <button class="btn" id="modeChipPan" onclick="setFramingMode('SMART_PORTRAIT_PAN')">📱 Dynamic 9:16 Pan</button>
               <button class="btn" id="modeChipSquare" onclick="setFramingMode('SQUARE_REACTION_11')">⬛ Square 1:1</button>
             </div>
           </div>
           <div id="framingDescText" style="font-size: 12px; color: var(--accent); font-weight: 600;">
-            Zone 1: Dual-tone hook headline • Zone 2: Centered 16:9 movie • Zone 3: Context punchline
+            Self-Aware Auto: Selects optimal framing (Dynamic 9:16 Pan, Dual-Pane Split, Canvas Fit, or 3-Zone Cinema) from content profile
           </div>
           <!-- Live Interactive Framing Preview Schematic -->
           <div id="framingSchematic" style="margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 18px; background: var(--card-outer); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px 18px;">
@@ -784,9 +785,10 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
             <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px;">
               <h2 style="font-size: 20px; font-weight: 800; letter-spacing: -0.02em;">✨ 100% Fully AI-Generated Multi-Shot Story Studio</h2>
               <span class="badge" style="border-color: var(--accent); color: var(--accent); font-size: 11px;">TRACK 2 ENGINE</span>
+              <span class="badge" style="border-color: var(--accent-lime); color: var(--accent-lime); font-size: 11px;">~60s 9:16 NARRATIVE</span>
             </div>
             <p style="font-size: 13px; color: var(--text-muted);">
-              Generates 4-to-5 sequential narrative shots with 100% character, facial, and visual consistency using Wan 2.2 I2V-A14B (MoE) & First-Last-Frame anchor chaining.
+              Generates 1-minute (55–65s) sequential 9:16 narrative videos completely from scratch in any required style using native Wan 2.1 T2V/I2V 14B &amp; audio-locked narration.
             </p>
           </div>
           <div class="system-status-pill">
@@ -809,16 +811,17 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
             </div>
           </div>
 
-          <!-- Visual Genre Selector Chips -->
+          <!-- Visual Genre Selector Chips & Arbitrary Custom Style Input -->
           <div>
-            <label style="font-weight: 700; font-size: 13px; display: block; margin-bottom: 8px;">Visual Aesthetic & Art Style Genre:</label>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;" id="genreChipGroup">
+            <label style="font-weight: 700; font-size: 13px; display: block; margin-bottom: 8px;">Visual Aesthetic &amp; Custom Style:</label>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;" id="genreChipGroup">
               <button class="btn genre-chip active" data-genre="PHOTOREAL_CINEMATIC" style="border-color: var(--accent); color: var(--accent);" onclick="setStoryGenre('PHOTOREAL_CINEMATIC', this)">🎬 Photoreal 35mm</button>
               <button class="btn genre-chip" data-genre="RETRO_CYBERPUNK" onclick="setStoryGenre('RETRO_CYBERPUNK', this)">🕶️ Retro Cyberpunk</button>
               <button class="btn genre-chip" data-genre="STUDIO_GHIBLI_ANIME" onclick="setStoryGenre('STUDIO_GHIBLI_ANIME', this)">🌸 Studio Ghibli Anime</button>
               <button class="btn genre-chip" data-genre="PIXAR_3D_CARTOON" onclick="setStoryGenre('PIXAR_3D_CARTOON', this)">🎨 Pixar 3D Animation</button>
               <button class="btn genre-chip" data-genre="COMIC_NOIR" onclick="setStoryGenre('COMIC_NOIR', this)">📜 Graphic Novel Noir</button>
             </div>
+            <input type="text" id="storyStyleInput" placeholder="Optional arbitrary style override (e.g. 1990s Studio Ghibli watercolor, Gritty 16mm documentary, Claymation stop-motion, Art Deco noir)..." class="directory-input" style="width: 100%;">
           </div>
 
           <!-- Narrative Mode & Shot Count Configuration -->
@@ -826,8 +829,8 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
             <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
               <span style="font-weight: 700; font-size: 13px;">Narrative Mode:</span>
               <div style="display: flex; gap: 6px;">
-                <button class="btn story-mode-btn" id="modeSingleStoryBtn" style="border-color: var(--accent); color: var(--accent);" onclick="setStoryMode('SINGLE_CONTINUOUS_STORY', this)">1 Cohesive Story (4–5 Connected Shots)</button>
-                <button class="btn story-mode-btn" id="modeAnthologyBtn" onclick="setStoryMode('ANTHOLOGY_VIRAL_SHORTS', this)">4–5 Independent Viral Shorts (Anthology)</button>
+                <button class="btn story-mode-btn" id="modeSingleStoryBtn" style="border-color: var(--accent); color: var(--accent);" onclick="setStoryMode('SINGLE_CONTINUOUS_STORY', this)">1 Cohesive Story (60s Connected Shots)</button>
+                <button class="btn story-mode-btn" id="modeAnthologyBtn" onclick="setStoryMode('ANTHOLOGY_VIRAL_SHORTS', this)">Independent Viral Shots (Anthology)</button>
               </div>
             </div>
 
@@ -835,8 +838,10 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
               <span style="font-weight: 700; font-size: 13px;">Shots:</span>
               <div style="display: flex; gap: 6px;">
                 <button class="btn story-shots-chip" data-shots="3" onclick="setStoryShots(3, this)">3</button>
-                <button class="btn story-shots-chip active" data-shots="4" style="border-color: var(--accent); color: var(--accent);" onclick="setStoryShots(4, this)">4</button>
+                <button class="btn story-shots-chip" data-shots="4" onclick="setStoryShots(4, this)">4</button>
                 <button class="btn story-shots-chip" data-shots="5" onclick="setStoryShots(5, this)">5</button>
+                <button class="btn story-shots-chip active" data-shots="10" style="border-color: var(--accent); color: var(--accent);" onclick="setStoryShots(10, this)">10 (60s)</button>
+                <button class="btn story-shots-chip" data-shots="12" onclick="setStoryShots(12, this)">12 (60s)</button>
               </div>
             </div>
           </div>
@@ -844,10 +849,10 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
           <!-- Primary Action Hero CTA -->
           <div style="display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 6px;">
             <div style="font-size: 12px; color: var(--text-muted);">
-              Generates Anchor Sheet → Synthesizes Voiceover Beats → Wan 2.1/2.2 I2V Chaining
+              Script Director → Audio-Locked Voiceover → Wan 2.1 T2V/I2V 14B → 1080x1920 Master
             </div>
             <button class="btn btn-primary btn-pill" id="btnGenerateStory" onclick="generateAiStory()">
-              <span>✨ GENERATE <span id="storyShotsNumLabel">4</span>-SHOT NARRATIVE SHORT</span>
+              <span>✨ GENERATE <span id="storyShotsNumLabel">10</span>-SHOT NARRATIVE SHORT</span>
               <span class="btn-icon-circle">🚀</span>
             </button>
           </div>
@@ -888,6 +893,20 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
             </div>
           </div>
 
+        </div>
+
+        <!-- Completed 1-Minute Narrative Videos Gallery -->
+        <div style="margin-top: 24px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px;">
+            <div>
+              <h3 style="font-size: 17px; font-weight: 800; letter-spacing: -0.01em;">Generated 9:16 Narrative Videos</h3>
+              <p style="font-size: 12px; color: var(--text-muted);">Persisted Division 1 renders ready for instant playback and verification.</p>
+            </div>
+            <button class="btn" onclick="fetchGenerativeVideos()">🔄 Refresh Narratives</button>
+          </div>
+          <div id="narrativeVideosGallery" class="grid-4">
+            <!-- Dynamically populated via fetchGenerativeVideos() -->
+          </div>
         </div>
 
       </section>
@@ -1053,7 +1072,8 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
     let shortsList = [];
     let selectedVideo = "";
     let activeBatchCount = 4;
-    let activeFramingMode = "CINEMATIC_3ZONE_916";
+    let activeFramingMode = "AUTO";
+    let lastPipelineStatus = "idle";
     let videoSortBy = "name";
     let videoViewMode = "grid";
     let currentSyndicationPkg = null;
@@ -1102,6 +1122,8 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
       fetchConfig();
       fetchVideos();
       fetchShorts();
+      fetchGenerativeVideos();
+      pollStoryStatus();
       fetchTelemetry();
       setInterval(fetchTelemetry, 2500);
     });
@@ -1110,7 +1132,10 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
       activeFramingMode = mode;
       updateFramingSchematic(mode);
       const descEl = document.getElementById("framingDescText");
-      if (mode === "CINEMATIC_3ZONE_916") {
+      if (mode === "AUTO") {
+        if (descEl) descEl.innerText = "Self-Aware Auto: Selects optimal framing (Dynamic 9:16 Pan, Dual-Pane Split, Canvas Fit, or 3-Zone Cinema) from content profile";
+        showToast("Framing: Self-Aware Auto Mode", "info");
+      } else if (mode === "CINEMATIC_3ZONE_916") {
         if (descEl) descEl.innerText = "Zone 1: Dual-tone hook headline • Zone 2: Centered 16:9 movie • Zone 3: Context punchline";
         showToast("Framing: 3-Zone Cinema 9:16 (Top Hook + Center Movie)", "info");
       } else if (mode === "SMART_PORTRAIT_PAN") {
@@ -1120,12 +1145,19 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         if (descEl) descEl.innerText = "1:1 Square Reaction crop centered on character reactions and intense dialogue";
         showToast("Framing: Square 1:1 Reaction Mode", "info");
       }
-      document.getElementById("modeChip3Zone").style.borderColor = (mode === "CINEMATIC_3ZONE_916") ? "var(--accent)" : "var(--border-subtle)";
-      document.getElementById("modeChip3Zone").style.color = (mode === "CINEMATIC_3ZONE_916") ? "var(--accent)" : "var(--text-muted)";
-      document.getElementById("modeChipPan").style.borderColor = (mode === "SMART_PORTRAIT_PAN") ? "var(--accent)" : "var(--border-subtle)";
-      document.getElementById("modeChipPan").style.color = (mode === "SMART_PORTRAIT_PAN") ? "var(--accent)" : "var(--text-muted)";
-      document.getElementById("modeChipSquare").style.borderColor = (mode === "SQUARE_REACTION_11") ? "var(--accent)" : "var(--border-subtle)";
-      document.getElementById("modeChipSquare").style.color = (mode === "SQUARE_REACTION_11") ? "var(--accent)" : "var(--text-muted)";
+      const modeMap = {
+        modeChipAuto: "AUTO",
+        modeChip3Zone: "CINEMATIC_3ZONE_916",
+        modeChipPan: "SMART_PORTRAIT_PAN",
+        modeChipSquare: "SQUARE_REACTION_11"
+      };
+      Object.entries(modeMap).forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.style.borderColor = (mode === val) ? "var(--accent)" : "var(--border-subtle)";
+          el.style.color = (mode === val) ? "var(--accent)" : "var(--text-muted)";
+        }
+      });
     }
 
     function updateFramingSchematic(mode) {
@@ -1136,7 +1168,21 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
       const b2 = document.getElementById("schematicBadge2");
       if (!vp || !titleEl) return;
 
-      if (mode === "CINEMATIC_3ZONE_916") {
+      if (mode === "AUTO") {
+        vp.style.borderColor = "var(--accent-lime)";
+        vp.innerHTML = `
+          <div style="width: 100%; height: 100%; background: linear-gradient(180deg, #121c30 0%, #0b1322 50%, #121c30 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 6px; text-align: center;">
+            <span style="font-size: 16px;">🤖</span>
+            <span style="font-size: 8px; font-weight: 800; color: var(--accent-lime);">SELF-AWARE</span>
+            <span style="font-size: 7px; color: var(--accent); line-height: 1.2;">PROFILE ADAPTIVE</span>
+            <span style="font-size: 6px; color: var(--text-muted); line-height: 1.2;">Speaker • Topic • Split • 3-Zone</span>
+          </div>
+        `;
+        titleEl.innerText = "Self-Aware Adaptive Framing (AUTO)";
+        detailEl.innerText = "Automatically inspects UniversalContentProfile and transcript beats to switch dynamically between tight speaker tracking, showcased product/screen close-ups, dual-pane split-screen, or 3-Zone Cinema.";
+        if (b1) { b1.innerText = "Content-Profile Aware"; b1.style.color = "var(--accent-lime)"; b1.style.borderColor = "var(--accent-lime)"; }
+        if (b2) { b2.innerText = "Multi-Cut Grounded"; b2.style.color = "var(--accent)"; b2.style.borderColor = "var(--accent)"; }
+      } else if (mode === "CINEMATIC_3ZONE_916") {
         vp.style.borderColor = "var(--accent)";
         vp.innerHTML = `
           <div style="height: 28%; background: #182235; border-bottom: 1px dashed rgba(255,221,0,0.5); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 4px; text-align: center;">
@@ -1212,6 +1258,7 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
       document.getElementById(tabId).style.display = "flex";
       btn.classList.add("active");
 
+      if (tabId === "storyTab") { fetchGenerativeVideos(); pollStoryStatus(); }
       if (tabId === "sourcingTab") fetchTrends();
       if (tabId === "syndicationTab") fetchReviewQueue();
       if (tabId === "learnerTab") fetchAnalytics();
@@ -1380,14 +1427,14 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
             <div class="video-card-body">
               <div>
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
-                  <span class="badge ${badgeClass}">${p.label}</span>
-                  <span class="mono" style="font-size: 11px; color: var(--text-muted);">${v.codec || 'avc'}</span>
+                  <span class="badge ${badgeClass}">${escapeHtml(p.label)}</span>
+                  <span class="mono" style="font-size: 11px; color: var(--text-muted);">${escapeHtml(v.codec || 'avc')}</span>
                 </div>
-                <div style="font-weight: 800; font-size: 14px; margin-bottom: 6px; word-break: break-all;">${v.filename}</div>
-                <div style="font-size: 12px; color: var(--text-muted); line-height: 1.4;">${p.description}</div>
+                <div style="font-weight: 800; font-size: 14px; margin-bottom: 6px; word-break: break-all;">${escapeHtml(v.filename)}</div>
+                <div style="font-size: 12px; color: var(--text-muted); line-height: 1.4;">${escapeHtml(p.description)}</div>
               </div>
               <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-subtle); padding-top: 10px; font-size: 12px;">
-                <span class="mono" style="color: var(--text-muted);">${v.duration_formatted} • ${v.size_mb} MB</span>
+                <span class="mono" style="color: var(--text-muted);">${escapeHtml(v.duration_formatted)} • ${Number(v.size_mb || 0)} MB</span>
                 <span style="color: var(--accent); font-weight: 800;">${isSel ? '● ACTIVE' : 'SELECT'}</span>
               </div>
             </div>
@@ -1505,19 +1552,23 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         const card = document.createElement("div");
         card.className = "short-card";
         card.onclick = () => openPlayer(s.video_url, s.title, `${(s.duration_seconds || 55).toFixed(1)}s • ${s.resolution || '1080x1920'}`);
-        const fMode = s.framing_mode || "CINEMATIC_3ZONE_916";
-        const fBadge = fMode === "SQUARE_REACTION_11" ? "⬛ 1:1" : (fMode === "SMART_PORTRAIT_PAN" ? "📱 9:16" : "🎬 3-ZONE");
+        const fMode = s.framing_mode || "AUTO";
+        const fBadge = fMode === "SQUARE_REACTION_11" ? "⬛ 1:1"
+          : (fMode === "SMART_PORTRAIT_PAN" || fMode === "FULL_FRAME_SPEAKER_TIGHT") ? "📱 9:16"
+          : (fMode === "DUAL_PANE_SPLIT_SCREEN" || fMode === "SPLIT_SCREEN") ? "🪟 SPLIT"
+          : (fMode === "AUTO") ? "🤖 AUTO"
+          : "🎬 3-ZONE";
         card.innerHTML = `
           <div class="short-thumb-box" style="position: relative; overflow: hidden; background: #000;">
-            ${s.thumbnail_url ? `<img src="${s.thumbnail_url}" alt="${s.title}">` : `<div style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; justify-content: center; height: 100%;">🎬 9:16 Short</div>`}
+            ${s.thumbnail_url ? `<img src="${escapeHtml(s.thumbnail_url)}" alt="${escapeHtml(s.title)}">` : `<div style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; justify-content: center; height: 100%;">🎬 9:16 Short</div>`}
             <span style="position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,0.8); border: 1px solid rgba(56, 189, 248, 0.4); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 10px; font-weight: 800;" class="mono">${fBadge}</span>
             <span style="position: absolute; bottom: 8px; right: 8px; background: rgba(0,0,0,0.85); border: 1px solid rgba(255,255,255,0.15); padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 800;" class="mono">${(s.duration_seconds || 55).toFixed(1)}s</span>
           </div>
           <div style="padding: 14px;">
-            <div style="font-weight: 800; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px;">${s.title}</div>
+            <div style="font-weight: 800; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px;">${escapeHtml(s.title)}</div>
             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-muted);">
-              <span>Short #${s.clip_index}</span>
-              <span class="mono" style="color: var(--accent); font-weight: 700;">${s.size_mb || 0} MB</span>
+              <span>Short #${Number(s.clip_index || 0)}</span>
+              <span class="mono" style="color: var(--accent); font-weight: 700;">${Number(s.size_mb || 0)} MB</span>
             </div>
           </div>
         `;
@@ -1543,14 +1594,24 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         renderShorts(shortsList);
         showToast(`Displaying all ${shortsList.length} certified shorts`, "info");
       } else if (type === "movie") {
-        const baseQuery = (selectedVideo || "").replace(/\.[^/.]+$/, "").toLowerCase();
+        if (!selectedVideo) {
+          renderShorts(shortsList);
+          showToast("Select a source video above to filter shorts by source", "info");
+          return;
+        }
+        const selLower = selectedVideo.toLowerCase();
+        const baseQuery = selLower.replace(/\.[^/.]+$/, "");
         const filtered = shortsList.filter(s => {
+          const srcFn = (s.source_filename || "").toLowerCase();
           const t = (s.title || "").toLowerCase();
           const u = (s.video_url || "").toLowerCase();
-          return (baseQuery && (t.includes(baseQuery) || u.includes(baseQuery))) || t.includes("movie") || t.includes("brand") || t.includes("spider") || u.includes("movie");
+          if (srcFn) {
+            return srcFn === selLower || (baseQuery && srcFn.includes(baseQuery));
+          }
+          return Boolean(baseQuery && (t.includes(baseQuery) || u.includes(baseQuery)));
         });
-        renderShorts(filtered.length ? filtered : shortsList);
-        showToast(`Filtered by source: ${filtered.length} shorts`, "info");
+        renderShorts(filtered);
+        showToast(`Filtered by ${selectedVideo}: ${filtered.length} shorts`, "info");
       } else if (type === "review") {
         const navBtn = document.querySelector('[onclick*="syndicationTab"]');
         if (navBtn) switchTab("syndicationTab", navBtn);
@@ -1614,25 +1675,49 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
           renderHudLogs();
         }
 
-        // Live timer updates
+        // Live timer updates & completion transition auto-refresh
         const sRes = await fetch("/api/status");
         const s = await sRes.json();
         const activeStageEl = document.getElementById("activeStageText");
         if (activeStageEl) activeStageEl.innerText = (s.current_stage || "IDLE").toUpperCase();
-        if (s.elapsed_seconds) {
-          const sec = Math.floor(s.elapsed_seconds);
+        const statusBadge = document.getElementById("pipelineStatusBadge");
+        if (statusBadge) {
+          if (s.status === "processing") {
+            statusBadge.innerText = "● PROCESSING";
+            statusBadge.style.color = "var(--accent)";
+            statusBadge.style.borderColor = "var(--accent)";
+          } else if (s.status === "failed") {
+            statusBadge.innerText = "● FAILED";
+            statusBadge.style.color = "var(--accent-red)";
+            statusBadge.style.borderColor = "var(--accent-red)";
+          } else {
+            statusBadge.innerText = "● READY";
+            statusBadge.style.color = "var(--accent-lime)";
+            statusBadge.style.borderColor = "var(--accent-lime)";
+          }
+        }
+        if (s.elapsed_seconds !== undefined) {
+          const sec = Math.floor(s.elapsed_seconds || 0);
           const elEl = document.getElementById("timerElapsed");
           if (elEl) elEl.innerText = `${String(Math.floor(sec/3600)).padStart(2,'0')}:${String(Math.floor((sec%3600)/60)).padStart(2,'0')}:${String(sec%60).padStart(2,'0')}`;
         }
-        if (s.estimated_remaining_seconds) {
-          const r = Math.floor(s.estimated_remaining_seconds);
+        if (s.estimated_remaining_seconds !== undefined) {
+          const r = Math.floor(s.estimated_remaining_seconds || 0);
           const remEl = document.getElementById("timerRemaining");
-          if (remEl) remEl.innerText = `${String(Math.floor(r/60)).padStart(2,'0')}:${String(r%60).padStart(2,'0')}`;
+          if (remEl) remEl.innerText = s.status === "processing" ? `${String(Math.floor(r/60)).padStart(2,'0')}:${String(r%60).padStart(2,'0')}` : "--:--";
         }
         if (s.total_clips) {
           const cpEl = document.getElementById("clipsProgress");
           if (cpEl) cpEl.innerText = `${s.active_clip_index || 0} / ${s.total_clips}`;
         }
+        if (lastPipelineStatus === "processing" && s.status === "completed") {
+          fetchShorts();
+          if (selectedVideo) fetchExtractionMemory(selectedVideo);
+          showToast(`Pipeline completed (${s.successful_shorts || s.total_clips || 0} shorts ready)!`, "success");
+        } else if (lastPipelineStatus === "processing" && s.status === "failed") {
+          showToast(`Pipeline failed: ${s.error || "Unknown error"}`, "error");
+        }
+        lastPipelineStatus = s.status || "idle";
       } catch (e) {
         console.error("fetchTelemetry error:", e);
       }
@@ -1744,7 +1829,7 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
           const infoDiv = document.createElement("div");
           infoDiv.innerHTML = `
             <div style="font-weight: 800; font-size: 14px;">${escapeHtml(item.title)}</div>
-            <div style="font-size: 12px; color: var(--text-muted);">${item.duration_seconds || 0}s • Mode: ${escapeHtml(item.framing_mode || "CINEMATIC_3ZONE_916")}</div>
+            <div style="font-size: 12px; color: var(--text-muted);">${item.duration_seconds || 0}s • Mode: ${escapeHtml(item.framing_mode || "AUTO")}</div>
           `;
           const btnGroup = document.createElement("div");
           btnGroup.style.cssText = "display: flex; gap: 8px;";
@@ -2017,9 +2102,11 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
        ══════════════════════════════════════════════════════════════════ */
     let activeStoryGenre = "PHOTOREAL_CINEMATIC";
     let activeStoryMode = "SINGLE_CONTINUOUS_STORY";
-    let activeStoryShots = 4;
+    let activeStoryShots = 10;
     let storyPollTimer = null;
     let lastGeneratedMasterVideo = null;
+    let lastGeneratedVideoUrl = null;
+    let lastStoryStatus = "idle";
 
     function setStoryGenre(genre, btn) {
       activeStoryGenre = genre;
@@ -2059,22 +2146,53 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
       }
       const lbl = document.getElementById("storyShotsNumLabel");
       if (lbl) lbl.innerText = n;
-      showToast(`Target: ${n} narrative shots`, "info");
+      showToast(`Target: ${n} narrative shots (~60s)`, "info");
     }
 
     function quickStoryTopic(type) {
       const input = document.getElementById("storyTopicInput");
+      const styleInput = document.getElementById("storyStyleInput");
       if (type === "cyberpunk") {
         input.value = "A cyberpunk courier woman discovers a forbidden memory chip in rainy Neo-Tokyo";
         setStoryGenre("RETRO_CYBERPUNK", document.querySelector('[data-genre="RETRO_CYBERPUNK"]'));
+        if (styleInput && !styleInput.value.trim()) styleInput.value = "1980s neon-drenched anime noir";
       } else if (type === "anime") {
         input.value = "A magical academy student awakens a sentient ancient sword in the ruins";
         setStoryGenre("STUDIO_GHIBLI_ANIME", document.querySelector('[data-genre="STUDIO_GHIBLI_ANIME"]'));
+        if (styleInput && !styleInput.value.trim()) styleInput.value = "1990s Studio Ghibli watercolor";
       } else if (type === "cartoon") {
         input.value = "A clumsy little kitchen robot tries to bake the ultimate birthday cake";
         setStoryGenre("PIXAR_3D_CARTOON", document.querySelector('[data-genre="PIXAR_3D_CARTOON"]'));
+        if (styleInput && !styleInput.value.trim()) styleInput.value = "Warm Pixar 3D CGI animation";
       }
       showToast("Story topic and matching aesthetic loaded!", "info");
+    }
+
+    function renderStoryboardBeats(shots, currentShot, status) {
+      const beatList = document.getElementById("storyboardBeatList");
+      if (!beatList) return;
+      if (!Array.isArray(shots) || shots.length === 0) {
+        beatList.innerHTML = `<div style="grid-column: 1/-1; font-size: 12px; color: var(--text-muted);">Planning shots &amp; synthesizing narration beats...</div>`;
+        return;
+      }
+      beatList.innerHTML = shots.map((s, idx) => {
+        const sId = s.shot_id || (idx + 1);
+        const isDone = (status === "completed") || (status === "processing" && currentShot > sId);
+        const isActive = (status === "processing" && currentShot === sId);
+        const borderCol = isDone ? "var(--accent-lime)" : (isActive ? "var(--accent)" : "var(--border-subtle)");
+        const stateTag = isDone ? "✓ DONE" : (isActive ? "● ACTIVE" : "QUEUED");
+        const tagCol = isDone ? "var(--accent-lime)" : (isActive ? "var(--accent)" : "var(--text-muted)");
+        return `
+          <div class="stat-tile" style="border-color: ${borderCol}; padding: 12px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <span class="mono" style="font-size: 11px; font-weight: 800; color: var(--text);">SHOT ${sId}</span>
+              <span class="mono" style="font-size: 10px; font-weight: 800; color: ${tagCol};">${stateTag}${s.duration_sec ? ` • ${Number(s.duration_sec).toFixed(1)}s` : ""}</span>
+            </div>
+            <div style="font-size: 11.5px; font-weight: 700; color: var(--accent-cyan); margin-bottom: 4px;">${escapeHtml(s.camera_direction || "")}</div>
+            <div style="font-size: 11.5px; color: var(--text-muted); line-height: 1.4;">${escapeHtml(s.dialogue || "")}</div>
+          </div>
+        `;
+      }).join("");
     }
 
     async function generateAiStory() {
@@ -2084,6 +2202,8 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         showToast("Please enter a story premise or topic prompt first", "warn");
         return;
       }
+      const styleInput = document.getElementById("storyStyleInput");
+      const customStyle = styleInput ? styleInput.value.trim() : "";
 
       const btn = document.getElementById("btnGenerateStory");
       if (btn) {
@@ -2091,16 +2211,18 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         btn.style.opacity = "0.7";
       }
 
-      showToast(`Synthesizing ${activeStoryShots}-shot story: "${topic.slice(0, 30)}..."`, "info");
+      showToast(`Synthesizing ${activeStoryShots}-shot 60s story: "${topic.slice(0, 30)}..."`, "info");
 
       const card = document.getElementById("storyboardCard");
-      if (card) card.style.display = "block";
+      if (card) card.style.display = "flex";
       document.getElementById("storyboardTitle").innerText = `Synthesizing: "${topic}"`;
       document.getElementById("storyboardStatusBadge").innerText = "PROCESSING";
       document.getElementById("storyboardStatusBadge").style.borderColor = "var(--accent)";
       document.getElementById("storyboardStatusBadge").style.color = "var(--accent)";
-      document.getElementById("storyboardProgressBar").style.width = "15%";
+      document.getElementById("storyboardProgressBar").style.width = "10%";
+      document.getElementById("storyboardProgressText").innerText = "Initializing 60s Narrative Pipeline...";
       document.getElementById("storyboardResultBox").style.display = "none";
+      renderStoryboardBeats([], 0, "processing");
 
       try {
         const res = await fetch("/api/generative/story", {
@@ -2109,20 +2231,34 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
           body: JSON.stringify({
             topic: topic,
             genre: activeStoryGenre,
+            style: customStyle || null,
             narrative_mode: activeStoryMode,
-            num_shots: activeStoryShots
+            num_shots: activeStoryShots,
+            target_duration_sec: 60
           })
         });
         const d = await res.json();
-        if (d.status === "error") {
-          showToast(`Error: ${d.error || 'Failed'}`, "error");
+        if (!res.ok || d.status === "error" || d.status === "failed") {
+          const errMsg = d.error || `HTTP ${res.status}`;
+          document.getElementById("storyboardStatusBadge").innerText = "FAILED";
+          document.getElementById("storyboardStatusBadge").style.borderColor = "var(--accent-red)";
+          document.getElementById("storyboardStatusBadge").style.color = "var(--accent-red)";
+          document.getElementById("storyboardProgressText").innerText = `Error: ${errMsg}`;
+          showToast(`Generation failed: ${errMsg}`, "error");
           if (btn) { btn.disabled = false; btn.style.opacity = "1"; }
           return;
         }
 
-        showToast("Script storyboard generated! Generating video shots...", "success");
+        lastGeneratedVideoUrl = null;
+        lastGeneratedMasterVideo = null;
+        lastStoryStatus = "processing";
+        if (d.story_title) {
+          document.getElementById("storyboardTitle").innerText = d.story_title;
+        }
+        showToast("Narrative job started! Streaming live shot progress...", "success");
         if (storyPollTimer) clearInterval(storyPollTimer);
         storyPollTimer = setInterval(pollStoryStatus, 2500);
+        pollStoryStatus();
       } catch (e) {
         showToast("Network error initiating AI story generation", "error");
         if (btn) { btn.disabled = false; btn.style.opacity = "1"; }
@@ -2135,53 +2271,129 @@ Select a short in the Review Queue or Gallery to view its multi-platform packagi
         const d = await res.json();
         if (!d || d.status === "idle") return;
 
+        const card = document.getElementById("storyboardCard");
+        if (card) card.style.display = "flex";
+        const titleEl = document.getElementById("storyboardTitle");
+        if (titleEl && d.story_title) titleEl.innerText = d.story_title;
+
         const pBar = document.getElementById("storyboardProgressBar");
         const pText = document.getElementById("storyboardProgressText");
         const badge = document.getElementById("storyboardStatusBadge");
 
+        renderStoryboardBeats(d.shots || [], d.current_shot || 0, d.status);
+
         if (d.status === "processing") {
-          const cur = d.current_shot || 1;
-          const tot = d.total_shots || 4;
-          const pct = Math.min(95, Math.round((cur / (tot + 1)) * 100));
+          const cur = d.current_shot || 0;
+          const tot = d.total_shots || activeStoryShots || 10;
+          const pct = Math.max(8, Math.min(95, Math.round((cur / (tot + 1)) * 100)));
+          const elapsedStr = d.elapsed_seconds ? ` • ${Number(d.elapsed_seconds).toFixed(1)}s` : "";
+          const stageStr = d.current_stage || "rendering";
           if (pBar) pBar.style.width = `${pct}%`;
-          if (pText) pText.innerText = `Shot ${cur} of ${tot} • Frame Sanitization & Anchor Chaining Active`;
+          if (pText) pText.innerText = `Shot ${cur} of ${tot} • ${stageStr}${elapsedStr}`;
+          if (badge) {
+            badge.innerText = "PROCESSING";
+            badge.style.borderColor = "var(--accent)";
+            badge.style.color = "var(--accent)";
+          }
+          if (!storyPollTimer) {
+            storyPollTimer = setInterval(pollStoryStatus, 2500);
+          }
         } else if (d.status === "completed") {
-          clearInterval(storyPollTimer);
+          if (storyPollTimer) { clearInterval(storyPollTimer); storyPollTimer = null; }
           if (pBar) pBar.style.width = "100%";
-          if (pText) pText.innerText = `All ${d.total_shots || 4} Shots Rendered & Stitched ✓`;
+          if (pText) pText.innerText = `All ${d.total_shots || 10} Shots Rendered & Stitched ✓`;
           if (badge) {
             badge.innerText = "COMPLETED";
             badge.style.borderColor = "var(--accent-lime)";
             badge.style.color = "var(--accent-lime)";
           }
           lastGeneratedMasterVideo = d.master_video_path;
+          lastGeneratedVideoUrl = d.video_url || null;
           const resBox = document.getElementById("storyboardResultBox");
           if (resBox) resBox.style.display = "flex";
           const pathEl = document.getElementById("storyboardMasterPath");
-          if (pathEl) pathEl.innerText = d.master_video_path || "master_narrative_short_9x16.mp4";
+          if (pathEl) pathEl.innerText = d.master_video_path || "master_narrative_short_1080p30.mp4";
 
           const btn = document.getElementById("btnGenerateStory");
           if (btn) { btn.disabled = false; btn.style.opacity = "1"; }
-          showToast("Multi-shot narrative video short completed! ✓", "success");
+          if (lastStoryStatus === "processing") {
+            showToast("Multi-shot 1-minute narrative video completed! ✓", "success");
+          }
+          fetchGenerativeVideos();
         } else if (d.status === "failed") {
-          clearInterval(storyPollTimer);
+          if (storyPollTimer) { clearInterval(storyPollTimer); storyPollTimer = null; }
           if (badge) {
             badge.innerText = "FAILED";
             badge.style.borderColor = "var(--accent-red)";
             badge.style.color = "var(--accent-red)";
           }
-          showToast(`Generation failed: ${d.error || 'Unknown'}`, "error");
+          if (pText) pText.innerText = `Failed: ${d.error || "Unknown error"}`;
+          if (lastStoryStatus === "processing") {
+            showToast(`Generation failed: ${d.error || "Unknown"}`, "error");
+          }
           const btn = document.getElementById("btnGenerateStory");
           if (btn) { btn.disabled = false; btn.style.opacity = "1"; }
         }
+        lastStoryStatus = d.status;
       } catch (e) {}
     }
 
     function openStoryPlayer() {
-      if (!lastGeneratedMasterVideo) return;
-      const filename = lastGeneratedMasterVideo.split(/[\\/]/).pop();
-      const streamUrl = `/api/shorts/stream?name=${encodeURIComponent(filename)}`;
+      let streamUrl = lastGeneratedVideoUrl;
+      if (!streamUrl && lastGeneratedMasterVideo) {
+        const filename = lastGeneratedMasterVideo.split(/[\\/]/).pop();
+        streamUrl = `/api/shorts/stream?name=${encodeURIComponent(filename)}`;
+      }
+      if (!streamUrl) {
+        showToast("No rendered narrative video URL available yet", "warn");
+        return;
+      }
       openPlayer(streamUrl, document.getElementById("storyboardTitle").innerText, "100% Fully AI-Generated Multi-Shot Narrative Short (9:16)");
+    }
+
+    async function fetchGenerativeVideos() {
+      const container = document.getElementById("narrativeVideosGallery");
+      if (!container) return;
+      try {
+        const res = await fetch("/api/generative/videos");
+        const d = await res.json();
+        const videos = d.videos || [];
+        if (videos.length === 0) {
+          container.innerHTML = `
+            <div style="grid-column: 1/-1; padding: 36px 24px; text-align: center; background: var(--panel); border: 1px dashed var(--border-subtle); border-radius: 14px;">
+              <div style="font-size: 30px; margin-bottom: 10px;">✨</div>
+              <div style="font-weight: 800; font-size: 14px; margin-bottom: 4px;">No 1-Minute Narrative Videos Generated Yet</div>
+              <div style="font-size: 12.5px; color: var(--text-muted);">Enter a story prompt and custom aesthetic above to synthesize a 60s 9:16 narrative short.</div>
+            </div>
+          `;
+          return;
+        }
+        container.innerHTML = "";
+        videos.forEach(v => {
+          const card = document.createElement("div");
+          card.className = "short-card";
+          const metaLabel = `${Number(v.duration_seconds || 0).toFixed(1)}s • ${v.resolution || "1080x1920"}`;
+          card.onclick = () => openPlayer(v.video_url, v.story_title || v.filename, metaLabel);
+          const styleBadge = escapeHtml(v.style || v.genre || "NARRATIVE");
+          card.innerHTML = `
+            <div class="short-thumb-box" style="position: relative; overflow: hidden; background: #000;">
+              ${v.thumbnail_url ? `<img src="${escapeHtml(v.thumbnail_url)}" alt="${escapeHtml(v.story_title || v.filename)}">` : `<div style="font-size: 12px; color: var(--text-muted); display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 6px;"><span style="font-size: 24px;">🎬</span><span>9:16 Narrative</span></div>`}
+              <span style="position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,0.82); border: 1px solid rgba(56, 189, 248, 0.45); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 10px; font-weight: 800; max-width: 85%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" class="mono">${styleBadge}</span>
+              <span style="position: absolute; bottom: 8px; right: 8px; background: rgba(0,0,0,0.85); border: 1px solid rgba(255,255,255,0.15); padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 800;" class="mono">${Number(v.duration_seconds || 0).toFixed(1)}s</span>
+            </div>
+            <div style="padding: 14px;">
+              <div style="font-weight: 800; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px;">${escapeHtml(v.story_title || v.filename)}</div>
+              <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-muted);">
+                <span>${escapeHtml(v.resolution || "1080x1920")}</span>
+                <span class="mono" style="color: var(--accent); font-weight: 700;">${v.size_mb || 0} MB</span>
+              </div>
+            </div>
+          `;
+          container.appendChild(card);
+        });
+      } catch (e) {
+        console.warn("fetchGenerativeVideos error:", e);
+      }
     }
 
     function sendStoryToSyndication() {

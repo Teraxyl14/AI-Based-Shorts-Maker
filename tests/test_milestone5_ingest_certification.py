@@ -22,16 +22,9 @@ def load_metadata():
         return json.load(f)
 
 def run_ffprobe(video_path):
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "stream=index,codec_type,codec_name,width,height,duration,sample_rate,channels,r_frame_rate",
-        "-show_entries", "format=duration,size,bit_rate",
-        "-of", "json",
-        video_path
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-    return json.loads(res.stdout)
+    from wsl2_gpu.media_tools import probe_media_streams
+
+    return probe_media_streams(video_path)
 
 
 class TestMilestone5IngestValidation:

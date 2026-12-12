@@ -16,9 +16,11 @@ Lifecycle:
 
 import gc
 import json
+import os
 import time
 import logging
 import threading
+import urllib.request
 import warnings
 from contextlib import contextmanager
 import multiprocessing as mp
@@ -30,6 +32,42 @@ logger = logging.getLogger("AetherVRAMOrchestrator")
 VRAM_BUDGET_MB = 16384
 NVML_SAMPLE_INTERVAL_S = 0.1
 _TERMINATE_GRACE_S = 5.0
+
+
+def _configure_model_cache_dirs() -> None:
+    """Directs HuggingFace/Torch/XDG/temp caches strictly onto M: (or container bind mounts)."""
+    from shared.paths import configure_m_drive_isolation
+    configure_m_drive_isolation()
+
+
+def _vllm_sleep(timeout_s: float = 10.0) -> bool:
+    """Puts vllm-brain into level-1 sleep to reclaim VRAM for ASR/Vision/Render."""
+    if os.getenv("AETHER_VLLM_PHASE_SLEEP", "1") != "1":
+        return False
+    base = os.getenv("VLLM_BRAIN_URL", "http://vllm-brain:8000").rstrip("/")
+    try:
+        req = urllib.request.Request(f"{base}/sleep?level=1", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            logger.info(f"vllm-brain entered sleep mode (HTTP {resp.status}).")
+            return resp.status == 200
+    except Exception as e:
+        logger.debug(f"vllm-brain sleep skipped: {type(e).__name__}: {e}")
+        return False
+
+
+def _vllm_wake(timeout_s: float = 15.0) -> bool:
+    """Wakes vllm-brain prior to Phase 2 multimodal editorial inference."""
+    if os.getenv("AETHER_VLLM_PHASE_SLEEP", "1") != "1":
+        return False
+    base = os.getenv("VLLM_BRAIN_URL", "http://vllm-brain:8000").rstrip("/")
+    try:
+        req = urllib.request.Request(f"{base}/wake_up", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            logger.info(f"vllm-brain woken up for VLM inference (HTTP {resp.status}).")
+            return resp.status == 200
+    except Exception as e:
+        logger.debug(f"vllm-brain wake skipped: {type(e).__name__}: {e}")
+        return False
 
 # Phase VRAM budget annotations (informational)
 PHASE_BUDGETS = {
@@ -479,12 +517,15 @@ def run_phase1_asr_worker(video_path: str, nats_url: str, result_pipe,
     import os
     import json
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    _configure_model_cache_dirs()
+    _vllm_sleep()
 
     # Resolve language override from argument, environment variable, or user config
     if language is None:
         language = os.environ.get("AETHER_WHISPER_LANGUAGE")
     if language is None:
-        for cfg_cand in ("/data/app_config.json", os.path.join(os.path.dirname(__file__), "..", "data", "app_config.json")):
+        from shared.paths import DATA_DIR, STUDIO_CONFIG_PATH
+        for cfg_cand in (os.path.join(DATA_DIR, "app_config.json"), STUDIO_CONFIG_PATH):
             if os.path.exists(cfg_cand):
                 try:
                     with open(cfg_cand, "r", encoding="utf-8") as f:
@@ -538,6 +579,8 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
     import sys
     import os
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    _configure_model_cache_dirs()
+    _vllm_sleep()
 
     if target_shorts_count is not None:
         os.environ["AETHER_TARGET_SHORTS"] = str(target_shorts_count)
@@ -584,6 +627,11 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
             scene_changes = vision_spoke.detect_scene_changes(video_path, duration, fps)
             spatial_events = vision_spoke.detect_spatial_events(video_path, duration, fps)
 
+        # Free YOLO VRAM before waking vllm-brain so the full RTX 5080 budget serves Qwen3-VL
+        del vision_spoke
+        _worker_cuda_cleanup()
+        _vllm_wake()
+
         # Serialize scene changes and spatial events
         scene_data = [sc.model_dump() if hasattr(sc, 'model_dump') else sc for sc in scene_changes]
         spatial_data = [pe.model_dump() if hasattr(pe, 'model_dump') else pe for pe in spatial_events]
@@ -613,28 +661,78 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
             transcript_words=words_data,
             video_duration=duration,
             fps=fps,
-            spatial_events=spatial_data
+            spatial_events=spatial_data,
+            defer_record=True,
         ))
 
-        # Convert ShortCandidates to serializable dicts
+        # Convert ShortCandidates to serializable dicts with profile-aware AUTO framing resolution
+        env_framing = (framing_mode or os.getenv("AETHER_FRAMING_MODE") or "AUTO").strip().upper()
+        explicit_modes = {
+            "CINEMATIC_3ZONE_916", "SMART_PORTRAIT_PAN", "SQUARE_REACTION_11",
+            "CANVAS_GRAPHIC_FIT", "FULL_FRAME_SPEAKER_TIGHT",
+            "FULL_FRAME_TOPIC_CLOSEUP", "DUAL_PANE_SPLIT_SCREEN",
+        }
+
         shorts_data = []
         for s in shorts:
             s_beats = []
             if hasattr(s, "beats") and s.beats:
                 s_beats = [b.model_dump() if hasattr(b, "model_dump") else b for b in s.beats]
             s_profile = getattr(s, "content_profile", None)
+            s_profile_str = s_profile.value if hasattr(s_profile, "value") else (str(s_profile) if s_profile else (resolved_profile or ""))
+
+            if env_framing in explicit_modes:
+                resolved_framing = env_framing
+            else:
+                prof_upper = str(s_profile_str).upper()
+                if "CINEMATIC_NARRATIVE" in prof_upper:
+                    resolved_framing = "CINEMATIC_3ZONE_916"
+                elif prof_upper in ("TECH_REVIEW_DEMO", "STAGE_PERFORMANCE", "CONVERSATIONAL_PODCAST", "GAMEPLAY_STREAM", "WILDLIFE_NATURE"):
+                    resolved_framing = "SMART_PORTRAIT_PAN"
+                else:
+                    raw_s_mode = str(getattr(s.framing_mode, "value", s.framing_mode) or "SMART_PORTRAIT_PAN")
+                    resolved_framing = raw_s_mode
+
+            hook_hl_text = getattr(s, "hook_headline", None)
+            hook_hl_phrase = getattr(s, "hook_highlight_phrase", None)
+            ctx_punchline = getattr(s, "context_punchline", None)
+
+            # Synthesize fallback Zone 1 & Zone 3 banners when CINEMATIC_3ZONE_916 is active and VLM was offline
+            if resolved_framing == "CINEMATIC_3ZONE_916":
+                s_words = [
+                    w for w in words_data
+                    if (w.get("end", 0.0) if isinstance(w, dict) else getattr(w, "end", 0.0)) >= s.start_time_seconds
+                    and (w.get("start", 0.0) if isinstance(w, dict) else getattr(w, "start", 0.0)) <= s.end_time_seconds
+                ]
+                if not hook_hl_text or not str(hook_hl_text).strip():
+                    if s_words:
+                        opening = " ".join(str(w.get("word", "") if isinstance(w, dict) else getattr(w, "word", "")).strip() for w in s_words[:8]).strip()
+                        hook_hl_text = (opening[:57] + "...") if len(opening) > 60 else opening
+                    if not hook_hl_text:
+                        hook_hl_text = (str(s.title or "Watch what happens next")[:60]).strip()
+                    if not hook_hl_phrase and hook_hl_text:
+                        hl_tokens = hook_hl_text.split()
+                        if len(hl_tokens) >= 3:
+                            hook_hl_phrase = " ".join(hl_tokens[-3:])
+                if not ctx_punchline or not str(ctx_punchline).strip():
+                    if len(s_words) > 8:
+                        closing = " ".join(str(w.get("word", "") if isinstance(w, dict) else getattr(w, "word", "")).strip() for w in s_words[-9:]).strip()
+                        ctx_punchline = (closing[:69] + "...") if len(closing) > 72 else closing
+                    elif s.reasoning:
+                        ctx_punchline = str(s.reasoning).strip()[:72]
+
             shorts_data.append({
                 "start_time_seconds": s.start_time_seconds,
                 "duration_seconds": s.duration_seconds,
                 "end_time_seconds": s.end_time_seconds,
                 "segments": getattr(s, "segments", None),
                 "title": s.title,
-                "hook_headline": getattr(s, "hook_headline", None),
-                "hook_highlight_phrase": getattr(s, "hook_highlight_phrase", None),
-                "context_punchline": getattr(s, "context_punchline", None),
-                "content_profile": s_profile.value if hasattr(s_profile, "value") else s_profile,
+                "hook_headline": hook_hl_text,
+                "hook_highlight_phrase": hook_hl_phrase,
+                "context_punchline": ctx_punchline,
+                "content_profile": s_profile_str or None,
                 "reasoning": s.reasoning,
-                "framing_mode": os.getenv("AETHER_FRAMING_MODE") or s.framing_mode,
+                "framing_mode": resolved_framing,
                 "beats": s_beats,
             })
 
@@ -646,6 +744,7 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
             "spatial_events": spatial_data,
             "transcript_beats": beats_data,
             "editorial_shorts": shorts_data,
+            "content_profile": resolved_profile,
             "video_duration": duration,
             "fps": fps,
             "width": width,
@@ -666,6 +765,7 @@ def run_phase2_vlm_editorial_worker(video_path: str, words_data: list,
             "editorial_shorts": [],
         })
     finally:
+        _vllm_sleep()
         _worker_cuda_cleanup()
         result_pipe.close()
 
@@ -680,6 +780,8 @@ def run_phase3_render_worker(video_path: str, render_manifest: dict,
     import sys
     import os
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    _configure_model_cache_dirs()
+    _vllm_sleep()
 
     logger_w = logging.getLogger("Phase3-Render-Worker")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -697,93 +799,253 @@ def run_phase3_render_worker(video_path: str, render_manifest: dict,
         words_data = render_manifest.get("words", [])
         spatial_data = render_manifest.get("spatial_events", [])
         scene_data = render_manifest.get("scene_changes", [])
-        scene_cut_frames = [sc.get("frame_idx", 0) for sc in scene_data]
         manifest_beats = render_manifest.get("transcript_beats", [])
         content_profile = render_manifest.get("content_profile") or os.getenv("AETHER_CONTENT_PROFILE")
 
-        evaluator = EngagementEvaluator(content_profile=content_profile)
+        src_w = float(render_manifest.get("video_width") or 0)
+        src_h = float(render_manifest.get("video_height") or 0)
+        if src_w <= 0 or src_h <= 0:
+            try:
+                from wsl2_gpu.media_tools import probe_dimensions
+                pw, ph = probe_dimensions(video_path)
+                if pw > 0 and ph > 0:
+                    src_w, src_h = float(pw), float(ph)
+            except Exception:
+                pass
+        if src_w <= 0 or src_h <= 0:
+            src_w, src_h = 1920.0, 1080.0
+
+        evaluator = EngagementEvaluator(
+            content_profile=content_profile,
+            src_width=src_w,
+            src_height=src_h,
+        )
 
         results = []
 
         for idx, short in enumerate(shorts, start=1):
             start_t = float(short["start_time_seconds"])
-            end_t = float(short["end_time_seconds"])
-            duration_t = end_t - start_t
+            end_t = float(short.get("end_time_seconds", start_t + float(short.get("duration_seconds", 50.0))))
+
+            # Parse segment-aware source windows (never span excluded sponsor gaps!)
+            raw_segs = short.get("segments") or []
+            src_segments: List[Tuple[float, float]] = []
+            for seg in raw_segs:
+                if isinstance(seg, dict):
+                    ss = float(seg.get("segment_start", seg.get("start", 0.0)))
+                    se = float(seg.get("segment_end", seg.get("end", 0.0)))
+                elif isinstance(seg, (list, tuple)) and len(seg) >= 2:
+                    ss = float(seg[0])
+                    se = float(seg[1])
+                else:
+                    continue
+                if se > ss:
+                    src_segments.append((ss, se))
+            if not src_segments:
+                src_segments = [(start_t, end_t)]
+
+            duration_t = round(sum(se - ss for ss, se in src_segments), 4)
             framing = short.get("framing_mode", "SMART_PORTRAIT_PAN")
+            if str(framing).upper() == "AUTO":
+                prof_str = str(short.get("content_profile") or content_profile or "").upper()
+                framing = "CINEMATIC_3ZONE_916" if "CINEMATIC_NARRATIVE" in prof_str else "SMART_PORTRAIT_PAN"
+
             fps = 30.0
             total_frames = int(round(duration_t * fps))
 
+            seg_windows: List[Tuple[float, float, float, float]] = []
+            cum_offset = 0.0
+            for ss, se in src_segments:
+                seg_dur = se - ss
+                seg_windows.append((ss, se, cum_offset, cum_offset + seg_dur))
+                cum_offset += seg_dur
+
+            def _map_to_stitched(ts: float) -> Optional[float]:
+                for ss, se, loc_s, _ in seg_windows:
+                    if ss <= ts <= se:
+                        return loc_s + (ts - ss)
+                return None
+
+            segs_desc = ", ".join(f"[{ss:.1f}s→{se:.1f}s]" for ss, se in src_segments)
             logger_w.info(
-                f"Rendering short {idx}: [{start_t:.1f}s → {end_t:.1f}s] "
-                f"({duration_t:.1f}s, {total_frames} frames) mode={framing}"
+                f"Rendering short {idx}: {segs_desc} "
+                f"(stitched={duration_t:.1f}s, {total_frames} frames, src={int(src_w)}x{int(src_h)}) mode={framing}"
             )
 
-            # ── Temporal Coordinate Normalization ──
-            # Normalize all spatial event timestamps, YOLO keypoints, and scene cuts relative to short window:
-            # t_rel = t_abs - short.start_time_seconds
+            # ── Piecewise Temporal Coordinate Normalization into [0, duration_t] ──
             norm_spatial_data = []
             for pe in spatial_data:
                 ts = float(pe.get("timestamp", 0.0) if isinstance(pe, dict) else getattr(pe, "timestamp", 0.0))
-                if start_t <= ts <= end_t:
-                    t_rel = ts - start_t
+                t_rel = _map_to_stitched(ts)
+                if t_rel is not None and 0.0 <= t_rel <= duration_t:
                     rel_frame = int(round(t_rel * fps))
                     if isinstance(pe, dict):
                         new_pe = pe.copy()
                         new_pe["timestamp"] = t_rel
                         new_pe["frame_idx"] = rel_frame
+                        new_pe["_stitched"] = True
+                        new_pe["already_normalized"] = True
                     else:
                         import copy
                         new_pe = copy.copy(pe)
                         new_pe.timestamp = t_rel
                         if hasattr(new_pe, "frame_idx"):
                             new_pe.frame_idx = rel_frame
+                        try:
+                            setattr(new_pe, "_stitched", True)
+                            setattr(new_pe, "already_normalized", True)
+                        except Exception:
+                            pass
                     norm_spatial_data.append(new_pe)
 
             norm_scene_data = []
             norm_scene_cut_frames = []
             for sc in scene_data:
                 ts = float(sc.get("timestamp", 0.0) if isinstance(sc, dict) else getattr(sc, "timestamp", 0.0))
-                if start_t <= ts <= end_t:
-                    t_rel = ts - start_t
+                t_rel = _map_to_stitched(ts)
+                if t_rel is not None and 0.0 <= t_rel <= duration_t:
                     rel_frame = int(round(t_rel * fps))
                     if isinstance(sc, dict):
                         new_sc = sc.copy()
                         new_sc["timestamp"] = t_rel
                         new_sc["frame_idx"] = rel_frame
+                        new_sc["_stitched"] = True
+                        new_sc["already_normalized"] = True
                     else:
                         import copy
                         new_sc = copy.copy(sc)
                         new_sc.timestamp = t_rel
                         if hasattr(new_sc, "frame_idx"):
                             new_sc.frame_idx = rel_frame
+                        try:
+                            setattr(new_sc, "_stitched", True)
+                            setattr(new_sc, "already_normalized", True)
+                        except Exception:
+                            pass
                     norm_scene_data.append(new_sc)
                     norm_scene_cut_frames.append(rel_frame)
 
-            # Filter transcript words relevant to this short window
-            short_words = [
-                w for w in words_data
-                if (w.get("end", 0.0) if isinstance(w, dict) else getattr(w, "end", 0.0)) >= start_t - 0.5 and
-                   (w.get("start", 0.0) if isinstance(w, dict) else getattr(w, "start", 0.0)) <= end_t + 0.5
-            ]
+            # Add stitch-seam cut teleports so OSQP teleports cleanly across multi-segment boundaries
+            for k in range(1, len(seg_windows)):
+                seam_t = seg_windows[k][2]
+                seam_f = int(round(seam_t * fps))
+                if 0 < seam_f < total_frames:
+                    norm_scene_data.append({
+                        "timestamp": seam_t,
+                        "frame_idx": seam_f,
+                        "confidence": 1.0,
+                        "change_type": "hard_cut",
+                        "_stitched": True,
+                        "already_normalized": True,
+                    })
+                    norm_scene_cut_frames.append(seam_f)
 
-            # Extract relevant transcript beats for this short
-            short_beats = short.get("beats", [])
-            if not short_beats and manifest_beats:
-                short_beats = [
+            # Piecewise-normalize words into stitched [0, duration_t] (filtering out words inside excluded gaps)
+            norm_words = []
+            for w in words_data:
+                ws = float(w.get("start", 0.0) if isinstance(w, dict) else getattr(w, "start", 0.0))
+                we = float(w.get("end", 0.0) if isinstance(w, dict) else getattr(w, "end", 0.0))
+                for ss, se, loc_s, loc_e in seg_windows:
+                    if we > ss and ws < se:
+                        n_ws = round(loc_s + max(0.0, ws - ss), 4)
+                        n_we = round(min(loc_e, loc_s + max(0.0, we - ss)), 4)
+                        if n_we <= n_ws:
+                            n_we = round(min(loc_e, n_ws + 0.05), 4)
+                        if n_we > n_ws:
+                            if isinstance(w, dict):
+                                nw = w.copy()
+                                nw["start"] = n_ws
+                                nw["end"] = n_we
+                                nw["_stitched"] = True
+                            else:
+                                nw = {
+                                    "word": getattr(w, "word", ""),
+                                    "start": n_ws,
+                                    "end": n_we,
+                                    "confidence": float(getattr(w, "confidence", 1.0)),
+                                    "speaker_id": getattr(w, "speaker_id", None),
+                                    "_stitched": True,
+                                }
+                            norm_words.append(nw)
+                        break
+
+            # Piecewise-normalize transcript beats into stitched [0, duration_t]
+            raw_beats = short.get("beats", [])
+            if not raw_beats and manifest_beats:
+                raw_beats = [
                     b for b in manifest_beats
-                    if (b.get("start_time", 0.0) if isinstance(b, dict) else getattr(b, "start_time", 0.0)) < end_t and
-                       (b.get("end_time", 0.0) if isinstance(b, dict) else getattr(b, "end_time", 0.0)) > start_t
+                    if any(
+                        (b.get("start_time", 0.0) if isinstance(b, dict) else getattr(b, "start_time", 0.0)) < se and
+                        (b.get("end_time", 0.0) if isinstance(b, dict) else getattr(b, "end_time", 0.0)) > ss
+                        for ss, se in src_segments
+                    )
                 ]
 
+            norm_beats = []
+            for b in raw_beats:
+                bs = float(b.get("start_time", 0.0) if isinstance(b, dict) else getattr(b, "start_time", 0.0))
+                be = float(b.get("end_time", 0.0) if isinstance(b, dict) else getattr(b, "end_time", 0.0))
+                for ss, se, loc_s, loc_e in seg_windows:
+                    ov_s = max(bs, ss)
+                    ov_e = min(be, se)
+                    if ov_e > ov_s:
+                        if isinstance(b, dict):
+                            nb = b.copy()
+                            nb["start_time"] = round(loc_s + (ov_s - ss), 4)
+                            nb["end_time"] = round(loc_s + (ov_e - ss), 4)
+                        else:
+                            import copy
+                            nb = copy.copy(b)
+                            nb.start_time = round(loc_s + (ov_s - ss), 4)
+                            nb.end_time = round(loc_s + (ov_e - ss), 4)
+                        norm_beats.append(nb)
+
+            # Evaluate engagement strictly on local stitched timeline [0, duration_t]
+            local_short = dict(short)
+            local_short["start_time_seconds"] = 0.0
+            local_short["end_time_seconds"] = duration_t
+            local_short["duration_seconds"] = duration_t
+            local_short["framing_mode"] = framing
+            local_short["segments"] = [[loc_s, loc_e] for _, _, loc_s, loc_e in seg_windows]
+            local_short["video_width"] = src_w
+            local_short["video_height"] = src_h
+
             # ── Visual Engagement Evaluation & Autonomous Self-Correction Loop ──
-            eval_report, corrected_segments, editorial_cuts, focal_targets = evaluator.evaluate_and_correct(
-                short_dict_or_candidate=short,
-                words=short_words if short_words else words_data,
+            eval_report, corrected_local_segments, editorial_cuts, focal_targets = evaluator.evaluate_and_correct(
+                short_dict_or_candidate=local_short,
+                words=norm_words,
                 spatial_events=norm_spatial_data,
-                transcript_beats=short_beats,
+                transcript_beats=norm_beats,
                 total_duration=duration_t,
                 content_profile=content_profile,
+                src_width=src_w,
+                src_height=src_h,
             )
+
+            # Map local stitched VideoSegments [0, duration_t] back to source coordinates [s_k, e_k]
+            corrected_segments: List[VideoSegment] = []
+            for cseg in corrected_local_segments:
+                for ss, se, loc_s, loc_e in seg_windows:
+                    ov_s = max(float(cseg.segment_start), loc_s)
+                    ov_e = min(float(cseg.segment_end), loc_e)
+                    if ov_e > ov_s + 1e-4:
+                        mapped_s = round(ss + (ov_s - loc_s), 4)
+                        mapped_e = round(ss + (ov_e - loc_s), 4)
+                        corrected_segments.append(VideoSegment(
+                            segment_start=mapped_s,
+                            segment_end=mapped_e,
+                            target_track_id=cseg.target_track_id,
+                            layout_mode=cseg.layout_mode,
+                            focal_target=cseg.focal_target,
+                            grounded_target=cseg.grounded_target,
+                            split_screen_config=cseg.split_screen_config,
+                            beat_id=cseg.beat_id,
+                        ))
+            if not corrected_segments:
+                corrected_segments = [
+                    VideoSegment(segment_start=ss, segment_end=se)
+                    for ss, se in src_segments
+                ]
 
             if eval_report.self_correction_applied:
                 logger_w.info(
@@ -805,13 +1067,16 @@ def run_phase3_render_worker(video_path: str, render_manifest: dict,
                 caption_text=short.get("title", ""),
             )
 
-            # Compute trajectory with focal targets and editorial cuts
+            # Compute trajectory with source geometry, focal targets, and editorial cuts
             crop_path = solve_trajectory(
                 spatial_events=norm_spatial_data,
                 scene_changes=norm_scene_data,
                 fps=fps,
                 total_frames=total_frames,
                 clip_start_s=0.0,
+                src_width=src_w,
+                src_height=src_h,
+                crop_width=src_h * (9.0 / 16.0),
                 focal_targets=focal_targets,
                 editorial_cuts=editorial_cuts,
             )
@@ -828,7 +1093,7 @@ def run_phase3_render_worker(video_path: str, render_manifest: dict,
                 output_dir=output_dir,
                 clip_manifest=clip,
                 clip_index=idx,
-                transcript_words=short_words if short_words else words_data,
+                transcript_words=norm_words,
                 target_resolution=(1080, 1920),
                 target_fps=int(fps),
                 codec="av1_nvenc",
@@ -838,7 +1103,7 @@ def run_phase3_render_worker(video_path: str, render_manifest: dict,
                 hook_headline=short.get("hook_headline") if isinstance(short, dict) else getattr(short, "hook_headline", None),
                 hook_highlight_phrase=short.get("hook_highlight_phrase") if isinstance(short, dict) else getattr(short, "hook_highlight_phrase", None),
                 context_punchline=short.get("context_punchline") if isinstance(short, dict) else getattr(short, "context_punchline", None),
-                framing_mode=str(short.get("framing_mode", "CINEMATIC_3ZONE_916") if isinstance(short, dict) else getattr(short, "framing_mode", "CINEMATIC_3ZONE_916")),
+                framing_mode=str(framing),
             )
 
             # Execute render pipeline

@@ -10,12 +10,22 @@ libraries are unavailable.
 """
 
 import os
+import sys
 import logging
 import subprocess
 from typing import Optional, Tuple, List, Iterator
 
 import numpy as np
 import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from shared.paths import configure_m_drive_isolation
+from wsl2_gpu.media_tools import (
+    resolve_ffmpeg,
+    probe_dimensions as mt_probe_dimensions,
+    probe_media_streams as mt_probe_media_streams,
+    check_nvdec_available,
+)
 
 logger = logging.getLogger("AetherVideoIO")
 
@@ -122,21 +132,14 @@ class FFmpegDecoder:
         logger.info(f"FFmpegDecoder initialized: {input_path} ({self._width}x{self._height}) → {self.device}")
 
     def _probe_dimensions(self) -> Tuple[int, int]:
-        """Queries video dimensions via ffprobe."""
+        """Queries video dimensions via media_tools."""
         try:
-            cmd = [
-                "ffprobe", "-v", "quiet",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height",
-                "-of", "csv=p=0",
-                self.input_path
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            dims = result.stdout.strip().split(",")
-            return int(dims[0]), int(dims[1])
+            w, h = mt_probe_dimensions(self.input_path)
+            if w > 0 and h > 0:
+                return w, h
         except Exception as e:
-            logger.error(f"ffprobe failed: {e}")
-            return 1920, 1080  # Sensible default
+            logger.error(f"Video dimension probe failed: {e}")
+        return 1920, 1080  # Sensible default
 
     @property
     def width(self) -> int:
@@ -148,32 +151,40 @@ class FFmpegDecoder:
 
     def decode_segment(self, start_s: float, end_s: float,
                        fps: float = 30.0) -> List[torch.Tensor]:
-        """Decodes a segment via FFmpeg pipe and returns [3, H, W] CUDA tensors."""
-        cmd = [
-            "ffmpeg", "-y",
-            "-hwaccel", "nvdec",
-            "-extra_hw_frames", "2",
-            "-ss", f"{start_s:.3f}",
-            "-to", f"{end_s:.3f}",
-            "-i", self.input_path,
-            "-f", "rawvideo", "-pix_fmt", "rgb24",
-            "pipe:1"
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        """Decodes a segment via FFmpeg pipe and returns [3, H, W] CUDA/CPU tensors."""
+        configure_m_drive_isolation()
+        ffmpeg_bin = resolve_ffmpeg()
+        seg_dur = max(0.01, float(end_s) - float(start_s))
+        attempts = [True, False] if check_nvdec_available() else [False]
         frame_bytes = self._width * self._height * 3
-        frames = []
+        frames: List[torch.Tensor] = []
 
-        while True:
-            data = proc.stdout.read(frame_bytes)
-            if not data or len(data) < frame_bytes:
+        for use_nvdec in attempts:
+            cmd = [ffmpeg_bin, "-y"]
+            if use_nvdec:
+                cmd += ["-hwaccel", "nvdec", "-extra_hw_frames", "2"]
+            cmd += [
+                "-ss", f"{start_s:.3f}",
+                "-t", f"{seg_dur:.3f}",
+                "-i", self.input_path,
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "pipe:1"
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            frames = []
+            while True:
+                data = proc.stdout.read(frame_bytes)
+                if not data or len(data) < frame_bytes:
+                    break
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(self._height, self._width, 3)
+                tensor = torch.from_numpy(arr.copy()).permute(2, 0, 1).float().to(self.device) / 255.0
+                frames.append(tensor)
+            proc.terminate()
+            proc.wait()
+            if frames or not use_nvdec:
                 break
-            arr = np.frombuffer(data, dtype=np.uint8).reshape(self._height, self._width, 3)
-            # Convert HWC uint8 → CHW float32 [0, 1] on GPU
-            tensor = torch.from_numpy(arr).permute(2, 0, 1).float().to(self.device) / 255.0
-            frames.append(tensor)
+            logger.warning(f"NVDEC decode yielded 0 frames for {self.input_path}; falling back to CPU FFmpeg.")
 
-        proc.terminate()
-        proc.wait()
         logger.info(f"FFmpegDecoder segment [{start_s:.2f}s - {end_s:.2f}s]: {len(frames)} frames")
         return frames
 
@@ -182,15 +193,17 @@ class FFmpegDecoder:
 
         Each frame is [3, H, W] float32 on self.device.
         """
-        cmd = [
-            "ffmpeg", "-y",
-            "-hwaccel", "nvdec",
-            "-extra_hw_frames", "2",
-        ]
+        configure_m_drive_isolation()
+        ffmpeg_bin = resolve_ffmpeg()
+        use_nvdec = check_nvdec_available()
+        cmd = [ffmpeg_bin, "-y"]
+        if use_nvdec:
+            cmd += ["-hwaccel", "nvdec", "-extra_hw_frames", "2"]
         if start_s > 0:
             cmd += ["-ss", f"{start_s:.3f}"]
         if end_s is not None:
-            cmd += ["-to", f"{end_s:.3f}"]
+            seg_dur = max(0.01, float(end_s) - float(start_s))
+            cmd += ["-t", f"{seg_dur:.3f}"]
         cmd += [
             "-i", self.input_path,
             "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -198,6 +211,7 @@ class FFmpegDecoder:
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         frame_bytes = self._width * self._height * 3
+        yielded = 0
 
         try:
             while True:
@@ -205,11 +219,33 @@ class FFmpegDecoder:
                 if not data or len(data) < frame_bytes:
                     break
                 arr = np.frombuffer(data, dtype=np.uint8).reshape(self._height, self._width, 3)
-                tensor = torch.from_numpy(arr).permute(2, 0, 1).float().to(self.device) / 255.0
+                tensor = torch.from_numpy(arr.copy()).permute(2, 0, 1).float().to(self.device) / 255.0
+                yielded += 1
                 yield tensor
         finally:
             proc.terminate()
             proc.wait()
+
+        if yielded == 0 and use_nvdec:
+            logger.warning(f"NVDEC pipe yielded 0 frames for {self.input_path}; retrying on CPU FFmpeg.")
+            cpu_cmd = [ffmpeg_bin, "-y"]
+            if start_s > 0:
+                cpu_cmd += ["-ss", f"{start_s:.3f}"]
+            if end_s is not None:
+                cpu_cmd += ["-t", f"{max(0.01, float(end_s) - float(start_s)):.3f}"]
+            cpu_cmd += ["-i", self.input_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+            proc_cpu = subprocess.Popen(cpu_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                while True:
+                    data = proc_cpu.stdout.read(frame_bytes)
+                    if not data or len(data) < frame_bytes:
+                        break
+                    arr = np.frombuffer(data, dtype=np.uint8).reshape(self._height, self._width, 3)
+                    tensor = torch.from_numpy(arr.copy()).permute(2, 0, 1).float().to(self.device) / 255.0
+                    yield tensor
+            finally:
+                proc_cpu.terminate()
+                proc_cpu.wait()
 
     def close(self):
         """No persistent resources to release for FFmpeg decoder."""
@@ -326,8 +362,10 @@ class FFmpegEncoder:
         self._codec = codec
         self._proc = None
 
+        configure_m_drive_isolation()
+        ffmpeg_bin = resolve_ffmpeg()
         cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin, "-y",
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-r", str(fps),
             "-i", "pipe:0",
@@ -423,60 +461,38 @@ def create_encoder(output_path: str, width: int, height: int,
         except Exception as e:
             logger.warning(f"NvEncoder init failed, falling back to FFmpeg: {e}")
 
-    # FFmpeg fallback: try av1_nvenc first, then libx264
-    codec = "av1_nvenc"
-    try:
-        test_cmd = [
-            "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.1",
-            "-c:v", "av1_nvenc", "-f", "null", "-"
-        ]
-        res = subprocess.run(test_cmd, capture_output=True, text=True, timeout=10)
-        if res.returncode != 0:
+    # FFmpeg fallback: try av1_nvenc first (if CUDA available), then libx264
+    codec = "libx264"
+    if torch.cuda.is_available():
+        try:
+            ffmpeg_bin = resolve_ffmpeg()
+            test_cmd = [
+                ffmpeg_bin, "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.1",
+                "-c:v", "av1_nvenc", "-f", "null", "-"
+            ]
+            res = subprocess.run(test_cmd, capture_output=True, text=True, timeout=10)
+            if res.returncode == 0:
+                codec = "av1_nvenc"
+        except Exception:
             codec = "libx264"
-    except Exception:
-        codec = "libx264"
 
     return FFmpegEncoder(output_path, width, height, fps=fps,
                          codec=codec, audio_path=audio_path)
 
 
 def probe_video_info(video_path: str) -> Tuple[int, int, float, float]:
-    """Probes video for width, height, fps, and duration.
+    """Probes video for width, height, fps, and duration via media_tools.
 
     Returns:
         (width, height, fps, duration_seconds)
     """
     try:
-        cmd = [
-            "ffprobe", "-v", "quiet",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,r_frame_rate,duration",
-            "-show_entries", "format=duration",
-            "-of", "json",
-            video_path
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        import json
-        info = json.loads(result.stdout)
-
-        stream = info.get("streams", [{}])[0]
-        width = int(stream.get("width", 1920))
-        height = int(stream.get("height", 1080))
-
-        # Parse fractional fps (e.g., "30000/1001")
-        fps_str = stream.get("r_frame_rate", "30/1")
-        if "/" in fps_str:
-            num, den = fps_str.split("/")
-            fps = float(num) / float(den)
-        else:
-            fps = float(fps_str)
-
-        # Duration from stream or format
-        duration = float(stream.get("duration", 0.0))
-        if duration <= 0:
-            duration = float(info.get("format", {}).get("duration", 0.0))
-
+        info = mt_probe_media_streams(video_path)
+        width = int(info.get("width") or 1920)
+        height = int(info.get("height") or 1080)
+        fps = float(info.get("fps") or 30.0)
+        duration = float(info.get("duration") or 0.0)
         return width, height, fps, duration
     except Exception as e:
         logger.error(f"Video probe failed for {video_path}: {e}")

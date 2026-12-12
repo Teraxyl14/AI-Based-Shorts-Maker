@@ -16,12 +16,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN echo "/usr/lib/wsl/lib" > /etc/ld.so.conf.d/00-wsl-nvidia.conf && ldconfig || true
 
 COPY wsl2_gpu/requirements-unified.txt /app/requirements.txt
-RUN python -m pip install --no-cache-dir -r /app/requirements.txt
+RUN python -m pip install --no-cache-dir -r /app/requirements.txt \
+    && rm -rf /usr/local/lib/python3.10/dist-packages/tests
 
 COPY shared /app/shared
 COPY wsl2_gpu /app/wsl2_gpu
 
 ENV PYTHONPATH=/app
+ENV AETHER_DATA_DIR=/data
+ENV AETHER_MODELS_DIR=/app/models
+ENV AETHER_MODEL_CACHE_DIR=/data/models
+ENV HF_HOME=/data/models/huggingface
+ENV TORCH_HOME=/data/models/torch
+ENV XDG_CACHE_HOME=/data/models/cache
+ENV PIP_CACHE_DIR=/data/_tmp/pip
+ENV TMPDIR=/tmp
+ENV TEMP=/tmp
+ENV TMP=/tmp
 ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
 # Ensure multiprocessing.spawn works correctly in container
 ENV PYTHONDONTWRITEBYTECODE=1

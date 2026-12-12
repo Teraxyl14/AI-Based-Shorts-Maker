@@ -12,6 +12,7 @@ selection combining speech pauses, sentence boundaries, and shot midpoints.
 import os
 import sys
 import json
+import math
 import logging
 import base64
 import subprocess
@@ -21,7 +22,9 @@ from pathlib import Path
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from shared.paths import TMP_DIR, configure_m_drive_isolation
 from shared.schemas import WordTimestamp, UniversalContentProfile
+from wsl2_gpu.media_tools import resolve_ffmpeg
 from wsl2_gpu.extraction_memory import (
     get_excluded_intervals,
     is_interval_excluded,
@@ -54,10 +57,10 @@ MIN_SHOT_DURATION = 0.5  # Ignore shots shorter than 500ms
 
 # ─── VLM token budget ────────────────────────────────────────────────────
 # Must match vLLM --max-model-len. Prompt text + images + output must fit.
-VLM_CONTEXT_TOKENS = int(os.getenv("VLLM_MAX_MODEL_LEN", "3072"))
-VLM_OUTPUT_TOKENS = 640          # 4 JSON shorts with title + reasoning
-PROMPT_SAFETY_TOKENS = 96        # chat template + tokenizer estimate slack
-CHARS_PER_TOKEN = 3.0            # conservative for timestamped transcript text
+VLM_CONTEXT_TOKENS = int(os.getenv("VLLM_MAX_MODEL_LEN", "8192"))
+VLM_OUTPUT_TOKENS = 1536         # 4 JSON shorts + hook headlines + punchlines
+PROMPT_SAFETY_TOKENS = 128       # chat template + tokenizer estimate slack
+CHARS_PER_TOKEN = 2.4            # realistic for timestamped transcript text
 # Qwen3-VL: 16px patches merged 2x2 -> one token per 32x32 block (+ wrappers)
 TOKENS_PER_IMAGE = (KEYFRAME_WIDTH // 32) * (KEYFRAME_HEIGHT // 32) + 8
 TRANSCRIPT_LEAD_IN_S = 10.0      # context kept before MIN_START_TIME
@@ -164,26 +167,25 @@ def extract_beats_for_candidate(
     from wsl2_gpu.fusion_consumer import extract_transcript_beats
     from shared.schemas import WordTimestamp, SpatialEvent
 
-    c_start = getattr(candidate, "start_time_seconds", 0.0)
-    c_dur = getattr(candidate, "duration_seconds", 30.0)
-    c_end = getattr(candidate, "end_time_seconds", c_start + c_dur)
+    segs = getattr(candidate, "segments", None)
+    if segs:
+        intervals = [(float(s), float(e)) for s, e in segs if float(e) > float(s)]
+    else:
+        c_start = getattr(candidate, "start_time_seconds", 0.0)
+        c_dur = getattr(candidate, "duration_seconds", 30.0)
+        c_end = getattr(candidate, "end_time_seconds", c_start + c_dur)
+        intervals = [(float(c_start), float(c_end))]
 
     words_in_window = []
     for w in transcript_words:
-        if isinstance(w, dict):
-            wt = WordTimestamp(**w)
-        else:
-            wt = w
-        if wt.end >= c_start and wt.start <= c_end:
+        wt = WordTimestamp(**w) if isinstance(w, dict) else w
+        if any(wt.end >= s and wt.start <= e for s, e in intervals):
             words_in_window.append(wt)
 
     s_events = []
     for s in spatial_events:
-        if isinstance(s, dict):
-            se = SpatialEvent(**s)
-        else:
-            se = s
-        if se.timestamp >= c_start - 1.0 and se.timestamp <= c_end + 1.0:
+        se = SpatialEvent(**s) if isinstance(s, dict) else s
+        if any(se.timestamp >= (seg_s - 1.0) and se.timestamp <= (seg_e + 1.0) for seg_s, seg_e in intervals):
             s_events.append(se)
 
     beats = extract_transcript_beats(words_in_window, s_events)
@@ -443,6 +445,242 @@ def detect_sponsor_segments(words: List[Any],
     return merged
 
 
+# ─── YouTube Outro / End-Card Detection & Stitch Boundary Snapping ───────────
+
+OUTRO_CUE_PHRASES = (
+    "thanks for watching",
+    "thank you for watching",
+    "thanks for hanging out",
+    "thank you for hanging out",
+    "check out some of",
+    "other ces content",
+    "link in the description",
+    "links in the description",
+    "see you in the next",
+    "until next time",
+    "subscribe",
+)
+
+
+def detect_outro_segments(words: List[Any],
+                          video_duration: float,
+                          tail_window_s: float = 25.0) -> List[Tuple[float, float, str]]:
+    """Detects YouTube outro / end-card regions in the final <= 25s of a video.
+
+    Returns:
+        List containing at most one (outro_start_s, video_duration, matched_cue) tuple.
+    """
+    if not words or video_duration <= 0.0:
+        return []
+
+    import re
+    tail_cutoff = max(0.0, video_duration - tail_window_s)
+    word_items: List[Tuple[float, float, str, str]] = []
+    for w in words:
+        if isinstance(w, dict):
+            s = float(w.get("start", 0.0))
+            e = float(w.get("end", 0.0))
+            raw_t = str(w.get("word", "")).strip()
+        else:
+            s = float(getattr(w, "start", 0.0))
+            e = float(getattr(w, "end", 0.0))
+            raw_t = str(getattr(w, "word", "")).strip()
+        if e > 0.0 and raw_t:
+            cleaned = re.sub(r'[^\w\s]', '', raw_t.lower()).strip()
+            if cleaned:
+                word_items.append((s, e, cleaned, raw_t))
+
+    if not word_items:
+        return []
+
+    earliest_outro_idx: Optional[int] = None
+    matched_reason = ""
+
+    for phrase in OUTRO_CUE_PHRASES:
+        tokens = phrase.split()
+        p_len = len(tokens)
+        for i in range(len(word_items) - p_len + 1):
+            ws = word_items[i][0]
+            if ws < tail_cutoff:
+                continue
+            window = [word_items[i + k][2] for k in range(p_len)]
+            if window == tokens:
+                if earliest_outro_idx is None or i < earliest_outro_idx:
+                    earliest_outro_idx = i
+                    matched_reason = phrase
+                break
+
+    if earliest_outro_idx is None:
+        return []
+
+    # Walk backward within the same sentence (up to 4s, staying >= video_duration - 28s)
+    # so the outro boundary sits cleanly after the preceding sentence / pause.
+    cue_idx = earliest_outro_idx
+    min_walk_time = max(0.0, max(tail_cutoff - 3.0, word_items[cue_idx][0] - 4.0))
+    while cue_idx > 0:
+        prev_s, prev_e, _, prev_raw = word_items[cue_idx - 1]
+        cur_s = word_items[cue_idx][0]
+        if prev_s < min_walk_time:
+            break
+        if prev_raw.endswith((".", "!", "?")) or (cur_s - prev_e) >= 0.35:
+            break
+        cue_idx -= 1
+
+    if cue_idx > 0:
+        prev_e = word_items[cue_idx - 1][1]
+        cur_s = word_items[cue_idx][0]
+        outro_start = max(0.0, min(cur_s - 0.10, (prev_e + cur_s) / 2.0))
+    else:
+        outro_start = max(0.0, word_items[cue_idx][0] - 0.30)
+
+    outro_start = round(max(0.0, outro_start), 2)
+    if video_duration - outro_start < 2.0:
+        return []
+    return [(outro_start, round(video_duration, 2), f"outro:{matched_reason}")]
+
+
+def _normalize_words_seq(transcript_words: Optional[List[Any]]) -> List[Tuple[float, float, str]]:
+    out: List[Tuple[float, float, str]] = []
+    for w in (transcript_words or []):
+        if isinstance(w, dict):
+            ws = float(w.get("start", 0.0))
+            we = float(w.get("end", 0.0))
+            wt = str(w.get("word", "")).strip()
+        else:
+            ws = float(getattr(w, "start", 0.0))
+            we = float(getattr(w, "end", 0.0))
+            wt = str(getattr(w, "word", "")).strip()
+        if we > ws and wt:
+            out.append((ws, we, wt))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def snap_stitch_start(gs: float,
+                      ge: float,
+                      words_seq: List[Tuple[float, float, str]],
+                      min_seg_dur: float = 3.0,
+                      max_search_s: float = 4.0,
+                      gap_only: bool = False) -> float:
+    """Snaps a stitch sub-segment start boundary to nearest sentence start or >=300ms silence gap."""
+    if not words_seq or (ge - gs) <= min_seg_dur:
+        return gs
+    hi = min(ge - min_seg_dur, gs + max_search_s)
+    if hi <= gs:
+        return gs
+
+    # Check if gs already sits cleanly in a >=300ms silence gap or after terminal sentence punctuation (no straddling word)
+    straddling = any(ws < gs < we for ws, we, _ in words_seq)
+    if not straddling:
+        prev_words = [(ws, we, wt) for ws, we, wt in words_seq if we <= gs]
+        next_words = [(ws, we, wt) for ws, we, wt in words_seq if ws >= gs]
+        if not next_words:
+            return gs
+        if not prev_words:
+            return gs
+        prev_e, prev_t = prev_words[-1][1], prev_words[-1][2]
+        next_s = next_words[0][0]
+        if prev_t.endswith((".", "!", "?")) or (next_s - prev_e) >= 0.30:
+            if (next_s - gs) <= 1.2:
+                return gs
+
+    sent_starts: List[float] = []
+    gap_starts: List[float] = []
+    any_starts: List[float] = []
+
+    for i, (ws, we, wt) in enumerate(words_seq):
+        if ws < gs:
+            continue
+        if ws > hi:
+            break
+        prev_end = words_seq[i - 1][1] if i > 0 else 0.0
+        prev_text = words_seq[i - 1][2] if i > 0 else ""
+        gap_before = ws - prev_end if i > 0 else 1.0
+        safe_s = max(gs, round(ws - min(0.06, max(0.0, gap_before * 0.4)), 2))
+        if safe_s > hi:
+            continue
+        if i > 0 and prev_text.endswith((".", "!", "?")):
+            sent_starts.append(safe_s)
+        elif gap_before >= 0.30:
+            gap_starts.append(safe_s)
+        elif prev_end <= gs:
+            any_starts.append(safe_s)
+
+    if sent_starts and (sent_starts[0] - gs) <= 2.5:
+        return sent_starts[0]
+    if gap_starts:
+        return gap_starts[0]
+    if sent_starts:
+        return sent_starts[0]
+    if not gap_only and any_starts:
+        return any_starts[0]
+    return gs
+
+
+def snap_stitch_end(gs: float,
+                    ge: float,
+                    target_end: float,
+                    words_seq: List[Tuple[float, float, str]],
+                    min_seg_dur: float = 3.0,
+                    max_search_s: float = 4.0,
+                    gap_only: bool = False) -> float:
+    """Snaps a stitch sub-segment end boundary to nearest sentence end (.!?) or >=300ms silence gap."""
+    if (ge - gs) <= min_seg_dur:
+        return min(ge, max(gs, target_end))
+    clamped_target = max(gs + min_seg_dur, min(ge, target_end))
+    if not words_seq:
+        return clamped_target
+
+    # Check if clamped_target already sits cleanly after terminal punctuation or in a >=300ms silence gap
+    straddling = any(ws < clamped_target < we for ws, we, _ in words_seq)
+    if not straddling:
+        prev_words = [(ws, we, wt) for ws, we, wt in words_seq if we <= clamped_target]
+        next_words = [(ws, we, wt) for ws, we, wt in words_seq if ws >= clamped_target]
+        if prev_words:
+            prev_e, prev_t = prev_words[-1][1], prev_words[-1][2]
+            next_s = next_words[0][0] if next_words else (clamped_target + 1.0)
+            if (prev_t.endswith((".", "!", "?")) or (next_s - prev_e) >= 0.30) and (clamped_target - prev_e) <= 0.60:
+                return clamped_target
+
+    lo = max(gs + min_seg_dur, clamped_target - max_search_s)
+    hi = min(ge, clamped_target + max_search_s * 0.5)
+    if hi <= lo:
+        return clamped_target
+
+    sent_ends: List[float] = []
+    gap_ends: List[float] = []
+    word_ends: List[float] = []
+
+    for i, (ws, we, wt) in enumerate(words_seq):
+        if we < lo:
+            continue
+        if we > hi:
+            break
+        next_start = words_seq[i + 1][0] if i + 1 < len(words_seq) else ge + 1.0
+        gap_after = next_start - we
+        safe_e = min(ge, round(we + min(0.08, max(0.0, gap_after * 0.35)), 2))
+        if safe_e < gs + min_seg_dur:
+            continue
+        if wt.endswith((".", "!", "?")):
+            sent_ends.append(safe_e)
+        elif gap_after >= 0.30:
+            gap_ends.append(safe_e)
+        else:
+            word_ends.append(safe_e)
+
+    if sent_ends:
+        best_sent = min(sent_ends, key=lambda x: abs(x - clamped_target))
+        if abs(best_sent - clamped_target) <= max(2.8, max_search_s * 0.75):
+            return best_sent
+    if gap_ends:
+        return min(gap_ends, key=lambda x: abs(x - clamped_target))
+    if sent_ends:
+        return min(sent_ends, key=lambda x: abs(x - clamped_target))
+    if not gap_only and word_ends:
+        return min(word_ends, key=lambda x: abs(x - clamped_target))
+    return clamped_target
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # EDITORIAL ENGINE
 # ═════════════════════════════════════════════════════════════════════════════
@@ -525,14 +763,17 @@ class EditorialEngine:
         if not shots or not os.path.exists(video_path):
             return []
 
+        configure_m_drive_isolation()
+        os.makedirs(TMP_DIR, exist_ok=True)
+        ffmpeg_bin = resolve_ffmpeg()
         keyframes = []
         scale_vf = (
             f"scale={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:force_original_aspect_ratio=decrease,"
             f"pad={KEYFRAME_WIDTH}:{KEYFRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
         )
-        with tempfile.TemporaryDirectory(prefix="aether_kf_") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="aether_kf_", dir=TMP_DIR) as tmpdir:
             if len(shots) > 1:
-                batch_cmd = ["ffmpeg", "-y"]
+                batch_cmd = [ffmpeg_bin, "-y"]
                 for idx, shot in enumerate(shots):
                     batch_cmd.extend(["-ss", f"{shot.midpoint_s:.3f}", "-i", video_path])
                 for idx, _ in enumerate(shots):
@@ -554,7 +795,7 @@ class EditorialEngine:
                 out_path = os.path.join(tmpdir, f"shot_{idx:04d}_mid.jpg")
                 if not os.path.exists(out_path):
                     cmd = [
-                        "ffmpeg", "-y",
+                        ffmpeg_bin, "-y",
                         "-ss", f"{mid:.3f}",
                         "-i", video_path,
                         "-vframes", "1",
@@ -647,15 +888,17 @@ class EditorialEngine:
                                  video_duration: float,
                                  transcript_budget_chars: Optional[int] = None,
                                  content_profile: Optional[UniversalContentProfile] = None,
-                                 heatmap_peaks: Optional[List[Tuple[float, float, float]]] = None) -> List[Dict[str, Any]]:
+                                 heatmap_peaks: Optional[List[Tuple[float, float, float]]] = None,
+                                 avoid_intervals: Optional[List[Tuple[float, float]]] = None) -> List[Dict[str, Any]]:
         """Builds an interleaved vision-language prompt for vLLM.
 
         The transcript is compacted so that text + image tokens + the reserved
         output tokens fit within VLM_CONTEXT_TOKENS.
         """
+        min_start = getattr(self, "min_start_time", MIN_START_TIME)
         lines = [
             ln for ln in self._group_transcript_lines(transcript_words)
-            if ln[0] >= MIN_START_TIME - TRANSCRIPT_LEAD_IN_S
+            if ln[0] >= min_start - TRANSCRIPT_LEAD_IN_S
         ]
         transcript_text = "{TRANSCRIPT}"
 
@@ -710,7 +953,7 @@ class EditorialEngine:
                 f"{profile_directive}"
                 f"SELECT exactly {self.target_shorts} non-overlapping narrative arcs for YouTube Shorts. "
                 f"Each short MUST:\n"
-                f"- Start at {MIN_START_TIME:.1f}s or later (strictly t >= 60.0s, NO intro teasers/montages)\n"
+                f"- Start at {min_start:.1f}s or later (strictly t >= {min_start:.1f}s, NO intro teasers/montages)\n"
                 f"- Be {self.min_duration:.0f}-{self.max_duration:.0f} seconds long (strictly {self.min_duration:.1f}s to {self.max_duration:.1f}s, max 1 minute)\n"
                 f"- Follow the 3-act narrative structure: Hook (0-5s, first spoken word <= 1.5s) → Escalation → Payoff (ending on a sentence boundary)\n"
                 f"- Be a self-contained single-topic story segment (strictly NO chronological summary montages across disjoint scenes)\n\n"
@@ -763,22 +1006,28 @@ class EditorialEngine:
             peaks_str = ", ".join(f"[{ps:.1f}s-{pe:.1f}s score={pv:.2f}]" for ps, pe, pv in heatmap_peaks[:5])
             heatmap_guidance = f"\nAUDIENCE REPLAY HEATMAP PEAKS (prioritize if narrative aligns): {peaks_str}\n"
 
+        avoid_guidance = ""
+        if avoid_intervals:
+            avoid_str = ", ".join(f"[{a:.1f}s-{b:.1f}s]" for a, b in avoid_intervals[:8])
+            avoid_guidance = f"\nFORBIDDEN TIME RANGES (sponsors/previously extracted — NEVER select or overlap): {avoid_str}\n"
+
         # Response format instructions
+        max_valid_start = max(self.min_start_time, video_duration - self.min_duration)
         content_blocks.append({
             "type": "text",
             "text": (
-                f"\n\nRespond with EXACTLY {self.target_shorts} shorts in this JSON format:\n"
+                f"\n\nRespond with up to {self.target_shorts} non-overlapping shorts (as many valid slots as fit within [t={self.min_start_time:.1f}s, {video_duration:.1f}s]) in this JSON format:\n"
                 '{\n'
                 '  "selected_shorts": [\n'
                 '    {\n'
-                f'      "start_time_seconds": <float, must be >= {self.min_start_time:.1f}>,\n'
-                f'      "duration_seconds": <float, must be {self.min_duration:.1f}-{self.max_duration:.1f}>,\n'
-                '      "segments": [[<float start1>, <float end1>], [<float start2>, <float end2>]],\n'
+                f'      "start_time_seconds": <float, strictly in [{self.min_start_time:.1f}, {max_valid_start:.1f}]>,\n'
+                f'      "duration_seconds": <float, must be {self.min_duration:.1f}-{self.max_duration:.1f}, and start_time_seconds + duration_seconds MUST be <= {video_duration:.1f}>,\n'
+                '      "segments": [[<float start_time_seconds>, <float end_time_seconds>]],\n'
                 '      "title": "<short title>",\n'
                 '      "hook_headline": "<top zone viral hook banner, max 60 chars, e.g. He changed one number and left with no evidence>",\n'
                 '      "hook_highlight_phrase": "<key phrase in hook headline to highlight in accent yellow/red, e.g. and left with no evidence>",\n'
                 '      "context_punchline": "<bottom zone punchline or stakes, e.g. one bite completely blows Kathcart\'s mind>",\n'
-                '      "framing_mode": "<CINEMATIC_3ZONE_916, SQUARE_REACTION_11, or SMART_PORTRAIT_PAN>",\n'
+                '      "framing_mode": "<SMART_PORTRAIT_PAN, CANVAS_GRAPHIC_FIT, CINEMATIC_3ZONE_916, or SQUARE_REACTION_11>",\n'
                 '      "reasoning": "<why this forms a cohesive 3-act narrative arc (Hook -> Escalation -> Payoff)>"\n'
                 '    }\n'
                 '  ]\n'
@@ -788,7 +1037,7 @@ class EditorialEngine:
                 '- Pattern 2 (Action / POV Hook): hook_headline="POV: Koenigsegg invented the legal money shift 💀", hook_highlight_phrase="the legal money shift 💀", framing_mode="CINEMATIC_3ZONE_916"\n'
                 '- Pattern 3 (Series / Comedy Climax): hook_headline="Catch-22: Milo\'s Olive Oil Scheme", context_punchline="one bite completely blows Kathcart\'s mind", framing_mode="CINEMATIC_3ZONE_916"\n'
                 '- Pattern 4 (Character Reaction Close-up): hook_headline="*SURPRISED HOW HE GOT HERE*", framing_mode="SQUARE_REACTION_11"\n'
-                f"{retention_guidance}{heatmap_guidance}"
+                f"{retention_guidance}{heatmap_guidance}{avoid_guidance}"
             )
         })
 
@@ -830,7 +1079,7 @@ class EditorialEngine:
             "response_format": {"type": "json_object"}
         }
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             return resp.json()
@@ -901,14 +1150,175 @@ class EditorialEngine:
                 words_seq.append((ws, we, wt))
 
         min_start = getattr(self, "min_start_time", MIN_START_TIME)
-        min_dur = getattr(self, "min_duration", MIN_DURATION)
+        orig_min_dur = getattr(self, "min_duration", MIN_DURATION)
+        min_dur = orig_min_dur
         max_dur = getattr(self, "max_duration", MAX_DURATION)
+        effective_floor = 48.2 if orig_min_dur >= 49.0 else min_dur
 
-        # Detect in-video sponsor reads and promotional fluff
+        # Detect in-video sponsor reads, promotional fluff, and YouTube end-card outros
         sponsor_intervals = detect_sponsor_segments(transcript_words or [])
         if sponsor_intervals:
             logger.info(f"Detected {len(sponsor_intervals)} in-video sponsor intervals: "
                         f"{[(round(s, 1), round(e, 1), r) for s, e, r in sponsor_intervals]}")
+
+        outro_intervals = detect_outro_segments(transcript_words or [], video_duration)
+        if outro_intervals:
+            logger.info(f"Detected outro/end-card interval: {outro_intervals}")
+
+        def _cand_intervals(cand: ShortCandidate) -> List[Tuple[float, float]]:
+            segs = getattr(cand, "segments", None)
+            if segs:
+                return [(float(s), float(e)) for s, e in segs if float(e) > float(s)]
+            return [(float(cand.start_time_seconds), float(cand.end_time_seconds))]
+
+        def _sync_override(cand: ShortCandidate) -> None:
+            segs = getattr(cand, "segments", None)
+            cand._end_time_override = float(segs[-1][1]) if segs else None
+
+        def _trim_against_interval(cand: ShortCandidate, occ_s: float, occ_e: float) -> bool:
+            """Trims overlapping edges of `cand` against `[occ_s, occ_e]` if remaining duration >= min_dur."""
+            segs = getattr(cand, "segments", None)
+            if segs and len(segs) > 1:
+                chosen_segs: Optional[List[Tuple[float, float]]] = None
+                for margin in (0.05, 0.0):
+                    new_segs: List[Tuple[float, float]] = []
+                    for ss, se in segs:
+                        if se <= occ_s or ss >= occ_e:
+                            new_segs.append((round(ss, 2), round(se, 2)))
+                        else:
+                            if ss < occ_s:
+                                trim_e = round(occ_s - margin, 2)
+                                if (trim_e - ss) >= 4.0:
+                                    new_segs.append((round(ss, 2), trim_e))
+                                elif margin > 0.0 and (occ_s - ss) >= 4.0:
+                                    new_segs.append((round(ss, 2), round(occ_s, 2)))
+                            if se > occ_e:
+                                trim_s = round(occ_e + margin, 2)
+                                if (se - trim_s) >= 4.0:
+                                    new_segs.append((trim_s, round(se, 2)))
+                                elif margin > 0.0 and (se - occ_e) >= 4.0:
+                                    new_segs.append((round(occ_e, 2), round(se, 2)))
+                    if new_segs and new_segs[0][0] >= min_start:
+                        tot = round(sum(e - s for s, e in new_segs), 2)
+                        if min_dur <= tot <= max_dur:
+                            chosen_segs = new_segs
+                            break
+                if not chosen_segs:
+                    return False
+                cand.segments = chosen_segs
+                cand.start_time_seconds = chosen_segs[0][0]
+                cand.duration_seconds = round(sum(e - s for s, e in chosen_segs), 2)
+                _sync_override(cand)
+                return True
+
+            cs = float(cand.start_time_seconds)
+            ce = float(cand.end_time_seconds)
+            if ce <= occ_s or cs >= occ_e:
+                return True
+            if cs >= occ_s and ce <= occ_e:
+                return False
+
+            candidates_lr: List[Tuple[float, float]] = []
+            if cs < occ_s and cs >= min_start:
+                trim_e = round(occ_s - 0.05, 2)
+                if (trim_e - cs) >= min_dur:
+                    candidates_lr.append((round(cs, 2), trim_e))
+                elif (occ_s - cs) >= min_dur:
+                    candidates_lr.append((round(cs, 2), round(occ_s, 2)))
+            if ce > occ_e:
+                trim_s = round(occ_e + 0.05, 2)
+                if (ce - trim_s) >= min_dur and trim_s >= min_start:
+                    candidates_lr.append((trim_s, round(ce, 2)))
+                elif (ce - occ_e) >= min_dur and occ_e >= min_start:
+                    candidates_lr.append((round(occ_e, 2), round(ce, 2)))
+
+            if not candidates_lr:
+                return False
+            best_s, best_e = max(candidates_lr, key=lambda p: p[1] - p[0])
+            cand.start_time_seconds = best_s
+            cand.duration_seconds = round(best_e - best_s, 2)
+            if segs and len(segs) == 1:
+                cand.segments = [(round(cand.start_time_seconds, 2), round(cand.start_time_seconds + cand.duration_seconds, 2))]
+            elif segs:
+                cand.segments = [(best_s, best_e)]
+            _sync_override(cand)
+            return True
+
+        # Compute total post-min_start free capacity to prevent greedy 58-60s shorts from starving 4th slot
+        target_quota = getattr(self, "target_shorts", TARGET_SHORTS)
+
+        def _calc_free_post_min(extra_intervals: List[Tuple[float, float]]) -> float:
+            occ_list: List[Tuple[float, float]] = [
+                (max(min_start, sp_s), min(video_duration, sp_e))
+                for sp_s, sp_e, _ in sponsor_intervals
+            ]
+            for ex_s, ex_e in extra_intervals:
+                occ_list.append((max(min_start, ex_s), min(video_duration, ex_e)))
+            if excluded_intervals:
+                occ_list.extend(
+                    (max(min_start, ex_s), min(video_duration, ex_e))
+                    for ex_s, ex_e in excluded_intervals
+                )
+            occ_list.sort(key=lambda x: x[0])
+            free_acc = 0.0
+            cur_f = min_start
+            for os_t, oe_t in occ_list:
+                if os_t > cur_f and (os_t - cur_f) >= 4.0:
+                    free_acc += (os_t - cur_f)
+                cur_f = max(cur_f, oe_t)
+            if video_duration > cur_f and (video_duration - cur_f) >= 4.0:
+                free_acc += (video_duration - cur_f)
+            return free_acc
+
+        active_outro_intervals: List[Tuple[float, float, str]] = []
+        free_post_min = _calc_free_post_min([])
+        if outro_intervals:
+            outro_pairs = [(os_t, oe_t) for os_t, oe_t, _ in outro_intervals]
+            free_no_outro = _calc_free_post_min(outro_pairs)
+            flex_floor = 48.2 if min_dur >= 49.0 else min_dur
+            if free_no_outro >= (target_quota * flex_floor):
+                active_outro_intervals = outro_intervals
+                free_post_min = free_no_outro
+                if min_dur >= 49.0 and free_no_outro < (target_quota * min_dur):
+                    min_dur = max(48.2, min(min_dur, round((free_no_outro / float(max(1, target_quota))) - 0.15, 2)))
+                    logger.info(f"Flexed effective min_dur to {min_dur:.2f}s to exclude YouTube outro while preserving {target_quota} shorts.")
+
+        def _remaining_free_with(extra_cand_intervals: List[Tuple[float, float]]) -> float:
+            occ_rem: List[Tuple[float, float]] = [
+                (max(min_start, sp_s), min(video_duration, sp_e))
+                for sp_s, sp_e, _ in (sponsor_intervals + active_outro_intervals)
+            ]
+            if excluded_intervals:
+                occ_rem.extend(
+                    (max(min_start, ex_s), min(video_duration, ex_e))
+                    for ex_s, ex_e in excluded_intervals
+                )
+            for v in valid:
+                for vs, ve in _cand_intervals(v):
+                    occ_rem.append((max(min_start, vs), min(video_duration, ve)))
+            for cs, ce in extra_cand_intervals:
+                occ_rem.append((max(min_start, cs), min(video_duration, ce)))
+            occ_rem.sort(key=lambda x: x[0])
+            free_acc = 0.0
+            cur_f = min_start
+            for os_t, oe_t in occ_rem:
+                if os_t > cur_f and (os_t - cur_f) >= 4.0:
+                    free_acc += (os_t - cur_f)
+                cur_f = max(cur_f, oe_t)
+            if video_duration > cur_f and (video_duration - cur_f) >= 4.0:
+                free_acc += (video_duration - cur_f)
+            return free_acc
+
+        fair_max_dur = max_dur
+        tight_quota_budget = (
+            target_quota > 1
+            and min_dur >= 45.0
+            and len(candidates) >= 2
+            and free_post_min >= (target_quota * min_dur)
+            and free_post_min < (target_quota * max_dur + 15.0)
+        )
+        if tight_quota_budget:
+            fair_max_dur = max(min_dur, min(max_dur, (free_post_min / float(target_quota)) - 0.15))
 
         for c in candidates:
             # Multi-segment non-linear narrative handling
@@ -916,20 +1326,35 @@ class EditorialEngine:
                 c.segments = [(float(s), float(e)) for s, e in c.segments if float(e) > float(s)]
                 if not c.segments:
                     continue
-                c.start_time_seconds = c.segments[0][0]
-                c.end_time_seconds = c.segments[-1][1]
-                c.duration_seconds = round(sum(e - s for s, e in c.segments), 2)
+                total_seg_dur = round(sum(e - s for s, e in c.segments), 2)
+                if total_seg_dur > max_dur:
+                    first_s, first_e = c.segments[0]
+                    first_dur = round(first_e - first_s, 2)
+                    if min_dur <= first_dur <= max_dur:
+                        c.segments = [(first_s, first_e)]
+                        c.start_time_seconds = first_s
+                        c.duration_seconds = first_dur
+                    elif min_dur <= c.duration_seconds <= max_dur and (c.start_time_seconds + c.duration_seconds) <= video_duration + 0.5:
+                        c.segments = None
+                    else:
+                        c.start_time_seconds = first_s
+                        c.duration_seconds = total_seg_dur
+                else:
+                    c.start_time_seconds = c.segments[0][0]
+                    c.duration_seconds = total_seg_dur
+                _sync_override(c)
 
-            # Hard rejection: in-video sponsor read / promotional ad contamination
+            # Hard rejection or boundary trim against in-video sponsor reads & YouTube outros (segment-aware)
             sponsor_overlap = False
-            for sp_s, sp_e, reason in sponsor_intervals:
-                if c.start_time_seconds < sp_e and c.end_time_seconds > sp_s:
-                    logger.warning(
-                        f"REJECTED sponsor-contaminated short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s]: '{c.title}' "
-                        f"(overlaps sponsor read '{reason}' at [{sp_s:.1f}s-{sp_e:.1f}s])"
-                    )
-                    sponsor_overlap = True
-                    break
+            for sp_s, sp_e, reason in (sponsor_intervals + active_outro_intervals):
+                if any(seg_s < sp_e and seg_e > sp_s for seg_s, seg_e in _cand_intervals(c)):
+                    if not _trim_against_interval(c, sp_s, sp_e):
+                        logger.warning(
+                            f"REJECTED sponsor/outro-contaminated short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s]: '{c.title}' "
+                            f"(overlaps '{reason}' at [{sp_s:.1f}s-{sp_e:.1f}s])"
+                        )
+                        sponsor_overlap = True
+                        break
             if sponsor_overlap:
                 continue
 
@@ -957,6 +1382,9 @@ class EditorialEngine:
                 first_w_start = hook_words[0][0]
                 if first_w_start < c.start_time_seconds:
                     c.start_time_seconds = max(min_start, round(first_w_start - 0.1, 2))
+                    if getattr(c, "segments", None) and len(c.segments) == 1:
+                        c.segments = [(round(c.start_time_seconds, 2), round(c.start_time_seconds + c.duration_seconds, 2))]
+                    _sync_override(c)
 
                 delay = round(max(0.0, first_w_start - c.start_time_seconds), 2)
                 if delay > MAX_HOOK_DELAY:
@@ -965,6 +1393,9 @@ class EditorialEngine:
                     if (cur_end - adjusted_start) >= min_dur:
                         c.start_time_seconds = adjusted_start
                         c.duration_seconds = round(cur_end - c.start_time_seconds, 2)
+                        if getattr(c, "segments", None) and len(c.segments) == 1:
+                            c.segments = [(round(c.start_time_seconds, 2), round(c.start_time_seconds + c.duration_seconds, 2))]
+                        _sync_override(c)
                         delay = round(first_w_start - c.start_time_seconds, 2)
                     else:
                         logger.warning(
@@ -973,10 +1404,19 @@ class EditorialEngine:
                         continue
                 c.first_word_delay = delay
 
-            # Payoff Enforcement (clean sentence/word boundary snap)
-            if words_seq and not getattr(c, "segments", None):
-                target_raw_end = c.start_time_seconds + c.duration_seconds
-                max_allowed_end = min(c.start_time_seconds + max_dur, video_duration)
+            # Payoff Enforcement (clean sentence/word boundary snap, clamping only if full dur starves remaining slots)
+            is_multi_seg = len(getattr(c, "segments", None) or []) > 1
+            needs_fair_clamp = False
+            if tight_quota_budget and not is_multi_seg:
+                rem_slots = max(0, target_quota - len(valid) - 1)
+                if rem_slots > 0:
+                    rem_after_full = _remaining_free_with(_cand_intervals(c))
+                    if rem_after_full < (rem_slots * min_dur):
+                        needs_fair_clamp = True
+            eff_max_dur_c = fair_max_dur if needs_fair_clamp else max_dur
+            if words_seq and not is_multi_seg:
+                target_raw_end = c.start_time_seconds + min(c.duration_seconds, eff_max_dur_c)
+                max_allowed_end = min(c.start_time_seconds + eff_max_dur_c, video_duration)
                 min_allowed_end = c.start_time_seconds + min_dur
 
                 eligible_payoffs = [
@@ -1007,8 +1447,17 @@ class EditorialEngine:
                             laughter_padding = min(2.5, speech_pause - 0.3)
                             snapped_end = min(max_allowed_end, best[1] + max(0.15, laughter_padding))
 
-                    c.duration_seconds = round(min(max_dur, snapped_end - c.start_time_seconds), 2)
+                    c.duration_seconds = round(min(eff_max_dur_c, snapped_end - c.start_time_seconds), 2)
                     c.payoff_snapped = True
+                    if getattr(c, "segments", None) and len(c.segments) == 1:
+                        c.segments = [(round(c.start_time_seconds, 2), round(c.start_time_seconds + c.duration_seconds, 2))]
+                    _sync_override(c)
+
+            if needs_fair_clamp and c.duration_seconds > fair_max_dur and not is_multi_seg:
+                c.duration_seconds = round(fair_max_dur, 2)
+                if getattr(c, "segments", None) and len(c.segments) == 1:
+                    c.segments = [(round(c.start_time_seconds, 2), round(c.start_time_seconds + c.duration_seconds, 2))]
+                _sync_override(c)
 
             # Duration bounds
             if c.duration_seconds < min_dur or c.duration_seconds > max_dur:
@@ -1026,30 +1475,51 @@ class EditorialEngine:
                 )
                 continue
 
-            # Overlap check with current batch
+            # Overlap check with current batch (trim/clamp partial overlaps if remaining >= min_dur)
             overlap = False
             for v in valid:
-                if (c.start_time_seconds < v.end_time_seconds and
-                    c.end_time_seconds > v.start_time_seconds):
-                    overlap = True
-                    logger.warning(
-                        f"REJECTED overlapping short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s] "
-                        f"with [{v.start_time_seconds:.1f}s-{v.end_time_seconds:.1f}s]"
-                    )
+                v_intervals = _cand_intervals(v)
+                for vs, ve in v_intervals:
+                    if any(cs < ve and ce > vs for cs, ce in _cand_intervals(c)):
+                        if _trim_against_interval(c, vs, ve):
+                            logger.info(
+                                f"Trimmed boundary overlap for short '{c.title}' -> "
+                                f"[{c.start_time_seconds:.2f}s-{c.end_time_seconds:.2f}s]"
+                            )
+                        else:
+                            overlap = True
+                            logger.warning(
+                                f"REJECTED overlapping short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s] "
+                                f"with [{v.start_time_seconds:.1f}s-{v.end_time_seconds:.1f}s]"
+                            )
+                            break
+                if overlap:
                     break
 
-            # Multi-Batch Exclusion check: Skip candidate if it overlaps with past batches
-            if not overlap and excluded_intervals and is_interval_excluded(c.start_time_seconds, c.end_time_seconds, excluded_intervals):
-                logger.warning(
-                    f"REJECTED previously extracted short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s]: '{c.title}' "
-                    f"(matches historical extraction memory)"
-                )
-                overlap = True
+            # Multi-Batch Exclusion check (segment-aware): trim partial overlap or reject if < min_dur
+            if not overlap and excluded_intervals:
+                for ex_s, ex_e in excluded_intervals:
+                    if is_interval_excluded(c.start_time_seconds, c.end_time_seconds, [(ex_s, ex_e)]) and any(
+                        seg_s < ex_e and seg_e > ex_s for seg_s, seg_e in _cand_intervals(c)
+                    ):
+                        if not _trim_against_interval(c, ex_s, ex_e):
+                            logger.warning(
+                                f"REJECTED previously extracted short [{c.start_time_seconds:.1f}s-{c.end_time_seconds:.1f}s]: '{c.title}' "
+                                f"(matches historical extraction memory)"
+                            )
+                            overlap = True
+                            break
+
+            # Re-verify no residual overlap with earlier valid shorts after sequential trims
+            if not overlap:
+                for v in valid:
+                    if any(cs < ve and ce > vs for cs, ce in _cand_intervals(c) for vs, ve in _cand_intervals(v)):
+                        overlap = True
+                        break
 
             if not overlap:
                 valid.append(c)
 
-        target_quota = getattr(self, "target_shorts", TARGET_SHORTS)
         logger.info(f"Validated {len(valid)}/{len(candidates)} shorts (rejected {len(candidates) - len(valid)})")
         return valid[:target_quota]
 
@@ -1075,26 +1545,33 @@ class EditorialEngine:
         existing = existing or []
         fallback_results: List[ShortCandidate] = []
         min_start = getattr(self, "min_start_time", MIN_START_TIME)
-        min_dur = getattr(self, "min_duration", MIN_DURATION)
+        orig_min_dur = getattr(self, "min_duration", MIN_DURATION)
+        min_dur = orig_min_dur
         max_dur = getattr(self, "max_duration", MAX_DURATION)
+        effective_floor = 48.2 if orig_min_dur >= 49.0 else min_dur
 
-        # Detect in-video sponsor reads and promotional fluff
+        # Detect in-video sponsor reads, promotional fluff, and YouTube end-card outros
         sponsor_intervals = detect_sponsor_segments(transcript_words or [])
+        outro_intervals = detect_outro_segments(transcript_words or [], video_duration)
+        active_outro_intervals: List[Tuple[float, float, str]] = []
 
-        if needed <= 0 or video_duration < (min_start + min_dur):
+        if needed <= 0 or video_duration < 30.0:
             return fallback_results
 
-        avail_capacity = video_duration - min_start
-        if avail_capacity < (needed * min_dur):
-            min_dur = max(30.0, avail_capacity / float(max(1, needed)))
+        def _item_intervals(s: Any) -> List[Tuple[float, float]]:
+            segs = getattr(s, "segments", None) if hasattr(s, "segments") else s.get("segments", None)
+            if segs:
+                return [(float(a), float(b)) for a, b in segs if float(b) > float(a)]
+            s_start = float(getattr(s, "start_time_seconds", 0.0) if hasattr(s, "start_time_seconds") else s.get("start_time_seconds", 0.0))
+            s_end = float(getattr(s, "end_time_seconds", 0.0) if hasattr(s, "end_time_seconds") else s.get("end_time_seconds", 0.0))
+            return [(s_start, s_end)] if s_end > s_start else []
 
         def collides(start_s: float, end_s: float) -> bool:
             for s in existing + fallback_results:
-                s_start = getattr(s, "start_time_seconds", 0.0) if hasattr(s, "start_time_seconds") else s.get("start_time_seconds", 0.0)
-                s_end = getattr(s, "end_time_seconds", 0.0) if hasattr(s, "end_time_seconds") else s.get("end_time_seconds", 0.0)
-                if start_s < s_end and end_s > s_start:
-                    return True
-            for sp_s, sp_e, _ in sponsor_intervals:
+                for s_start, s_end in _item_intervals(s):
+                    if start_s < s_end and end_s > s_start:
+                        return True
+            for sp_s, sp_e, _ in (sponsor_intervals + active_outro_intervals):
                 if start_s < sp_e and end_s > sp_s:
                     return True
             if excluded_intervals:
@@ -1103,20 +1580,23 @@ class EditorialEngine:
                         return True
             return False
 
-        def get_free_gaps(candidate_list: List[Any]) -> List[Tuple[float, float]]:
+        def get_free_gaps(candidate_list: List[Any],
+                          eff_min_start: Optional[float] = None,
+                          extra_outro: Optional[List[Tuple[float, float, str]]] = None) -> List[Tuple[float, float]]:
+            bound_start = min_start if eff_min_start is None else eff_min_start
             all_occ = []
             for s in candidate_list:
-                s_start = getattr(s, "start_time_seconds", 0.0) if hasattr(s, "start_time_seconds") else s.get("start_time_seconds", 0.0)
-                s_end = getattr(s, "end_time_seconds", 0.0) if hasattr(s, "end_time_seconds") else s.get("end_time_seconds", 0.0)
-                all_occ.append((max(min_start, s_start), min(video_duration, s_end)))
-            for sp_s, sp_e, _ in sponsor_intervals:
-                all_occ.append((max(min_start, sp_s), min(video_duration, sp_e)))
+                for s_start, s_end in _item_intervals(s):
+                    all_occ.append((max(bound_start, s_start), min(video_duration, s_end)))
+            outro_list = active_outro_intervals if extra_outro is None else extra_outro
+            for sp_s, sp_e, _ in (sponsor_intervals + outro_list):
+                all_occ.append((max(bound_start, sp_s), min(video_duration, sp_e)))
             if excluded_intervals:
                 for ex_s, ex_e in excluded_intervals:
-                    all_occ.append((max(min_start, ex_s), min(video_duration, ex_e)))
+                    all_occ.append((max(bound_start, ex_s), min(video_duration, ex_e)))
             all_occ.sort(key=lambda x: x[0])
             gaps = []
-            curr_t = min_start
+            curr_t = bound_start
             for os_t, oe_t in all_occ:
                 if os_t > curr_t:
                     gaps.append((curr_t, os_t))
@@ -1125,9 +1605,49 @@ class EditorialEngine:
                 gaps.append((curr_t, video_duration))
             return gaps
 
-        def gap_capacity(gaps: List[Tuple[float, float]]) -> int:
-            return sum(int((ge - gs) // min_dur) for gs, ge in gaps if (ge - gs) >= min_dur)
+        def gap_capacity(gaps: List[Tuple[float, float]], eff_min_dur: Optional[float] = None) -> int:
+            d = min_dur if eff_min_dur is None else eff_min_dur
+            return sum(int((ge - gs) // d) for gs, ge in gaps if (ge - gs) >= d)
 
+        def total_viable_free(gaps: List[Tuple[float, float]], min_piece: float = 4.0) -> float:
+            return sum((ge - gs) for gs, ge in gaps if (ge - gs) >= min_piece)
+
+        # Strict input duration & min_start_time gate (never fabricate shorts on <60s or <min_start+min_dur videos)
+        if needed <= 0 or video_duration < 60.0 or video_duration < (min_start + 30.0):
+            return fallback_results
+
+        # Exclude YouTube outro when remaining free capacity can cover `needed` shorts
+        # (allowing min_dur to gently flex from 50.0 down to 48.2s >= 48.0s qa_gate)
+        if outro_intervals:
+            gaps_with_outro = get_free_gaps(existing, extra_outro=[])
+            free_with_outro = total_viable_free(gaps_with_outro, min_piece=4.0)
+            gaps_no_outro = get_free_gaps(existing, extra_outro=outro_intervals)
+            free_no_outro = total_viable_free(gaps_no_outro, min_piece=4.0)
+            flex_floor = 48.2 if min_dur >= 49.0 else min_dur
+            allow_30s_outro_excl = (min_dur < 49.0) or (free_with_outro < (needed * flex_floor))
+            if free_no_outro >= (needed * flex_floor) or (
+                allow_30s_outro_excl and video_duration >= 120.0 and free_no_outro >= (needed * 30.0)
+            ):
+                active_outro_intervals = outro_intervals
+                if min_dur >= 49.0 and free_no_outro < (needed * min_dur) and free_no_outro >= (needed * 48.2):
+                    min_dur = max(48.2, min(min_dur, round((free_no_outro / float(max(1, needed))) - 0.15, 2)))
+                    logger.info(f"Fallback flexed effective min_dur to {min_dur:.2f}s to exclude YouTube outro.")
+
+        # Evaluate actual free gaps AFTER subtracting sponsors, outro, excluded intervals, and existing shorts
+        init_gaps = get_free_gaps(existing)
+        total_free_dur = total_viable_free(init_gaps, min_piece=4.0)
+
+        if total_free_dur < 30.0:
+            return fallback_results
+
+        # Adaptively lower effective min_dur toward 30.0s ONLY when video >= 120s and post-min_start free time allows
+        if total_free_dur < (needed * min_dur):
+            if video_duration >= 120.0 and total_free_dur >= (needed * 30.0):
+                min_dur = max(30.0, (total_free_dur / float(max(1, needed))) - 0.5)
+            elif total_free_dur < min_dur:
+                return fallback_results
+
+        words_seq_all = _normalize_words_seq(transcript_words)
         # ── 1. Normalize and filter transcript words (t >= min_start) ──
         valid_words = []
         for w in (transcript_words or []):
@@ -1170,18 +1690,33 @@ class EditorialEngine:
         shot_midpoints = sorted(set(shot_midpoints))
         shot_cuts = sorted(set(shot_cuts))
 
-        # ── 3. Initial Gap Capacity & Tight Packing Check ──
+        # ── 3. Initial Gap Capacity & Tight Packing / Multi-Segment Check ──
         init_gaps = get_free_gaps(existing)
         total_cap = gap_capacity(init_gaps)
-        target_needed = min(needed, total_cap)
+        max_stitch_cap = max(total_cap, int(total_free_dur // min_dur))
+        target_needed = min(needed, max_stitch_cap)
         if target_needed <= 0:
             return fallback_results
 
+        needs_stitching = (total_cap < target_needed)
         total_avail_dur = sum((ge - gs) for gs, ge in init_gaps if (ge - gs) >= min_dur)
-        slack = total_avail_dur - (target_needed * min_dur)
+        slack = total_free_dur - (target_needed * min_dur)
         is_tight = (slack < 2.0)
+        slot_max_dur = min(max_dur, min_dur + max(0.5, slack / float(max(1, target_needed)))) if (needs_stitching or slack < 12.0) else max_dur
 
         viable_gaps = [(gs, ge) for gs, ge in init_gaps if (ge - gs) >= min_dur]
+
+        def _preserves_capacity(cand_s: float, cand_e: float, rem_needed_after: int) -> bool:
+            if rem_needed_after <= 0:
+                return True
+            test_cands = existing + fallback_results + [
+                ShortCandidate(start_time_seconds=cand_s, duration_seconds=(cand_e - cand_s), title="", reasoning="")
+            ]
+            rem_gaps = get_free_gaps(test_cands)
+            if not needs_stitching:
+                return gap_capacity(rem_gaps) >= rem_needed_after
+            rem_free = total_viable_free(rem_gaps, min_piece=5.0)
+            return rem_free >= (rem_needed_after * min_dur + 1.0) and (cand_e - cand_s) <= (slot_max_dur + 0.5)
 
         # ── 4. Strategy A: Multi-Modal Speech Pause + Shot Cut Alignment (slack >= 2.0) ──
         if not is_tight and valid_words and len(valid_words) >= 10:
@@ -1221,14 +1756,14 @@ class EditorialEngine:
                     for p_end in gap_ends:
                         cand_end = min(gap_end, p_end)
                         for sc in shot_cuts:
-                            if abs(sc - p_end) <= 0.4 and sc <= gap_end and (sc - cand_start) <= max_dur and (sc - cand_start) >= min_dur:
+                            if abs(sc - p_end) <= 0.4 and sc <= gap_end and (sc - cand_start) <= slot_max_dur and (sc - cand_start) >= min_dur:
                                 cand_end = sc
                                 break
 
                         dur = cand_end - cand_start
                         if dur < min_dur:
                             continue
-                        if dur > max_dur:
+                        if dur > slot_max_dur:
                             break
 
                         words_in_win = [w for w in valid_words if w["start"] >= cand_start and w["end"] <= cand_end]
@@ -1269,10 +1804,7 @@ class EditorialEngine:
                 if not collides(c_s, c_e):
                     # Invariant: accepting this candidate must preserve sufficient capacity for remaining slots
                     rem_needed_after = target_needed - len(fallback_results) - 1
-                    test_cands = existing + fallback_results + [
-                        ShortCandidate(start_time_seconds=c_s, duration_seconds=c_dur, title="", reasoning="")
-                    ]
-                    if gap_capacity(get_free_gaps(test_cands)) < rem_needed_after:
+                    if not _preserves_capacity(c_s, c_e, rem_needed_after):
                         continue
 
                     short_idx = len(existing) + len(fallback_results) + 1
@@ -1311,7 +1843,7 @@ class EditorialEngine:
                     dur = s_end - s_start
                     if dur < min_dur:
                         continue
-                    if dur > max_dur:
+                    if dur > slot_max_dur:
                         break
                     if s_end > video_duration:
                         continue
@@ -1328,10 +1860,7 @@ class EditorialEngine:
                     break
                 if not collides(s_start, s_end):
                     rem_needed_after = target_needed - len(fallback_results) - 1
-                    test_cands = existing + fallback_results + [
-                        ShortCandidate(start_time_seconds=s_start, duration_seconds=dur, title="", reasoning="")
-                    ]
-                    if gap_capacity(get_free_gaps(test_cands)) < rem_needed_after:
+                    if not _preserves_capacity(s_start, s_end, rem_needed_after):
                         continue
 
                     short_idx = len(existing) + len(fallback_results) + 1
@@ -1365,9 +1894,103 @@ class EditorialEngine:
                     continue
                 slots_to_add = min(remaining_needed, max_in_gap)
 
+                if needs_stitching:
+                    # Pack sequentially while snapping to clean sentence/pause boundaries and preserving >= effective_floor for remaining slots
+                    slot_floor = min(min_dur, effective_floor)
+                    fair_share = total_free_dur / float(max(1, target_needed))
+                    if slack < 8.0:
+                        target_slot_dur = slot_floor if (total_free_dur - target_needed * min_dur) < 2.0 else min_dur
+                    else:
+                        target_slot_dur = min(slot_max_dur, max(min_dur, min(fair_share, min_dur + max(0.25, slack / float(max(1, target_needed))))))
+                    cursor_t = g_start
+                    for _ in range(slots_to_add):
+                        if len(fallback_results) >= target_needed:
+                            break
+                        if cursor_t + slot_floor > g_end:
+                            break
+                        s_start = snap_stitch_start(
+                            cursor_t, g_end, words_seq_all,
+                            min_seg_dur=slot_floor,
+                            max_search_s=1.2 if slack < 8.0 else 2.0,
+                            gap_only=False,
+                        ) if words_seq_all else cursor_t
+                        if s_start + slot_floor > g_end:
+                            s_start = cursor_t
+
+                        rem_needed_after = target_needed - len(fallback_results) - 1
+                        max_end = min(g_end, s_start + target_slot_dur + (1.0 if slack < 8.0 else 1.5))
+                        if words_seq_all:
+                            cand_end = snap_stitch_end(
+                                s_start, max_end, min(max_end, s_start + target_slot_dur),
+                                words_seq_all, min_seg_dur=slot_floor, max_search_s=2.5, gap_only=False,
+                            )
+                            # Verify snapping doesn't starve remaining slots or Strategy D's sentence-snapping reserve
+                            reserve_slack = (
+                                2.10
+                                if (needs_stitching and rem_needed_after > 0 and (total_free_dur - target_needed * slot_floor) < 5.0)
+                                else (0.10 if rem_needed_after > 0 else 0.0)
+                            )
+                            rem_before_this = total_viable_free(get_free_gaps(existing + fallback_results), min_piece=4.0)
+                            rem_test_cands = existing + fallback_results + [
+                                ShortCandidate(start_time_seconds=s_start, duration_seconds=max(slot_floor, cand_end - s_start), title="", reasoning="")
+                            ]
+                            rem_free_test = total_viable_free(get_free_gaps(rem_test_cands), min_piece=4.0)
+                            if rem_needed_after > 0 and rem_free_test < (rem_needed_after * slot_floor + reserve_slack):
+                                max_allowed_dur = max(slot_floor, rem_before_this - (rem_needed_after * slot_floor + reserve_slack) - 0.05)
+                                tight_hi = min(g_end, s_start + max_allowed_dur)
+                                s_end = snap_stitch_end(
+                                    s_start, tight_hi, tight_hi,
+                                    words_seq_all, min_seg_dur=slot_floor, max_search_s=1.5, gap_only=False,
+                                )
+                                if (s_end - s_start) > max_allowed_dur:
+                                    s_end = tight_hi
+                            else:
+                                s_end = cand_end
+                        else:
+                            s_end = min(max_end, s_start + target_slot_dur)
+                        dur = round(min(slot_max_dur, max(slot_floor, s_end - s_start)), 2)
+                        s_end = round(min(g_end, s_start + dur), 2)
+                        dur = round(s_end - s_start, 2)
+                        cursor_t = s_end + 0.05
+
+                        short_idx = len(existing) + len(fallback_results) + 1
+                        words_in_slot = [w for w in valid_words if s_start <= w["start"] and w["end"] <= s_end]
+                        if words_in_slot:
+                            first_w = words_in_slot[0]
+                            first_delay = max(0.0, first_w["start"] - s_start)
+                            hook_text = " ".join([w["word"] for w in words_in_slot[:5]])
+                            payoff_text = " ".join([w["word"] for w in words_in_slot[-5:]])
+                            title = f"Narrative Arc {short_idx}: {hook_text[:30]}..."
+                            reasoning = (
+                                f"Hook (0-5s): Speech starts at +{first_delay:.2f}s on '{hook_text[:25]}'. "
+                                f"Escalation: Narrative arc progression across {dur:.1f}s. "
+                                f"Payoff: Conclusion on '{payoff_text[-25:]}' at {s_end:.2f}s."
+                            )
+                            f_delay = first_delay
+                        else:
+                            title = f"Narrative Arc {short_idx}"
+                            reasoning = (
+                                f"Hook (0-5s): Visual arc entry at {s_start:.2f}s. "
+                                f"Escalation: Narrative arc progression across {dur:.1f}s. "
+                                f"Payoff: Visual arc conclusion at {s_end:.2f}s."
+                            )
+                            f_delay = 0.10
+
+                        fallback_results.append(ShortCandidate(
+                            start_time_seconds=round(s_start, 2),
+                            duration_seconds=round(dur, 2),
+                            title=title,
+                            reasoning=reasoning,
+                            framing_mode="SMART_PORTRAIT_PAN",
+                            first_word_delay=round(f_delay, 2),
+                            payoff_snapped=True
+                        ))
+                        remaining_needed -= 1
+                    continue
+
                 slot_width = g_len / slots_to_add
                 is_slot_tight = (slot_width < min_dur + 1.0)
-                target_slot_dur = min(max_dur, max(min_dur, slot_width - 0.5))
+                target_slot_dur = min(slot_max_dur, max(min_dur, slot_width - 0.5))
 
                 for slot_i in range(slots_to_add):
                     if len(fallback_results) >= target_needed:
@@ -1398,9 +2021,9 @@ class EditorialEngine:
                             s_end = win_start + target_slot_dur
 
                     dur = round(s_end - s_start, 2)
-                    if dur > max_dur:
-                        s_end = s_start + max_dur
-                        dur = max_dur
+                    if dur > slot_max_dur:
+                        s_end = s_start + slot_max_dur
+                        dur = slot_max_dur
                     elif dur < min_dur:
                         s_end = s_start + min_dur
                         dur = min_dur
@@ -1440,6 +2063,191 @@ class EditorialEngine:
                     ))
                     remaining_needed -= 1
 
+        # ── 7. Strategy D: Multi-Segment Stitching Across Free Sub-Intervals ──
+        stitch_min_dur = min(min_dur, effective_floor)
+        while (video_duration >= 120.0 or total_free_dur >= needed * 30.0) and len(fallback_results) < target_needed:
+            rem_gaps = [(gs, ge) for gs, ge in get_free_gaps(existing + fallback_results) if (ge - gs) >= 4.0]
+            if not rem_gaps or total_viable_free(rem_gaps, min_piece=4.0) < stitch_min_dur:
+                rem_gaps = [(gs, ge) for gs, ge in get_free_gaps(existing + fallback_results) if (ge - gs) >= 2.0]
+            if not rem_gaps or sum(ge - gs for gs, ge in rem_gaps) < stitch_min_dur:
+                break
+
+            rem_gaps.sort(key=lambda g: g[0])
+            segs: List[Tuple[float, float]] = []
+            target_stitch = min(max_dur, max(min_dur, stitch_min_dur) + 2.5)
+
+            for snap_strict in (True, False):
+                segs = []
+                acc_dur = 0.0
+                for g_idx, (gs, ge) in enumerate(rem_gaps):
+                    gs_safe = math.ceil(gs * 100.0) / 100.0
+                    ge_safe = math.floor(ge * 100.0) / 100.0
+                    if ge_safe <= gs_safe + 2.0:
+                        continue
+                    if acc_dur >= stitch_min_dur:
+                        break
+
+                    rem_after_this = sum(
+                        max(0.0, (math.floor(rge * 100.0) / 100.0) - (math.ceil(rgs * 100.0) / 100.0))
+                        for rgs, rge in rem_gaps[g_idx + 1:]
+                        if (rge - rgs) >= 2.0
+                    )
+                    seg_min = min(3.0, max(1.5, (ge_safe - gs_safe) * 0.5))
+                    avail_slack_start = max(0.0, (acc_dur + (ge_safe - gs_safe) + rem_after_this) - stitch_min_dur)
+                    gs_snapped = (
+                        snap_stitch_start(
+                            gs_safe, ge_safe, words_seq_all,
+                            min_seg_dur=seg_min,
+                            max_search_s=min(3.5, max(0.4, avail_slack_start)) if snap_strict else 1.5,
+                            gap_only=(not snap_strict),
+                        )
+                        if words_seq_all else gs_safe
+                    )
+                    if (ge_safe - gs_snapped < 2.0) or (acc_dur + (ge_safe - gs_snapped) + rem_after_this < stitch_min_dur):
+                        gs_snapped = gs_safe
+
+                    g_len = ge_safe - gs_snapped
+                    need_more = target_stitch - acc_dur
+                    avail_slack = max(0.0, (acc_dur + g_len + rem_after_this) - stitch_min_dur)
+
+                    if g_len <= need_more:
+                        if words_seq_all and snap_strict:
+                            min_end_keep = max(gs_snapped + seg_min, ge_safe - avail_slack) if avail_slack > 0.05 else ge_safe
+                            # First search strictly within slack that preserves stitch_min_dur (up to 6.0s)
+                            ge_snapped = snap_stitch_end(
+                                gs_snapped, ge_safe, ge_safe, words_seq_all,
+                                min_seg_dur=max(seg_min, min_end_keep - gs_snapped),
+                                max_search_s=min(6.0, max(0.5, avail_slack)),
+                                gap_only=True,
+                            )
+                            # Verify ge_snapped actually sits on .!? or >=0.30s pause; if not, search up to 6.0s and recover deficit from adjacent slot if possible
+                            if words_seq_all:
+                                has_clean_in_slack = any(
+                                    min_end_keep <= round(we + 0.08, 2) <= ge_safe
+                                    and (wt.endswith((".", "!", "?")) or ((words_seq_all[wi + 1][0] - we) >= 0.30 if wi + 1 < len(words_seq_all) else True))
+                                    for wi, (_, we, wt) in enumerate(words_seq_all)
+                                )
+                                if not has_clean_in_slack:
+                                    wider_e = snap_stitch_end(
+                                        gs_snapped, ge_safe, ge_safe, words_seq_all,
+                                        min_seg_dur=seg_min, max_search_s=6.0, gap_only=True,
+                                    )
+                                    deficit = stitch_min_dur - (acc_dur + (wider_e - gs_snapped) + rem_after_this)
+                                    if deficit > 0.0 and deficit <= 3.5 and fallback_results:
+                                        # Try trimming an adjacent fallback_results short down toward stitch_min_dur to preserve clean sentence boundary
+                                        for adj_c in fallback_results:
+                                            if getattr(adj_c, "segments", None) and len(adj_c.segments) > 1:
+                                                continue
+                                            adj_slack = adj_c.duration_seconds - stitch_min_dur
+                                            if adj_slack >= deficit + 0.05 and abs(adj_c.end_time_seconds - rem_gaps[-1][0]) <= 0.25:
+                                                new_adj_end = snap_stitch_end(
+                                                    adj_c.start_time_seconds,
+                                                    adj_c.end_time_seconds - deficit,
+                                                    adj_c.end_time_seconds - deficit,
+                                                    words_seq_all,
+                                                    min_seg_dur=stitch_min_dur,
+                                                    max_search_s=1.5,
+                                                    gap_only=True,
+                                                )
+                                                freed = adj_c.end_time_seconds - new_adj_end
+                                                if freed >= deficit and (new_adj_end - adj_c.start_time_seconds) >= stitch_min_dur:
+                                                    adj_c.duration_seconds = round(new_adj_end - adj_c.start_time_seconds, 2)
+                                                    adj_c._end_time_override = None
+                                                    rem_gaps[-1] = (round(new_adj_end + 0.05, 2), rem_gaps[-1][1])
+                                                    rem_after_this += freed - 0.05
+                                                    ge_snapped = wider_e
+                                                    break
+                        elif words_seq_all:
+                            ge_snapped = snap_stitch_end(
+                                gs_snapped, ge_safe, ge_safe, words_seq_all,
+                                min_seg_dur=max(seg_min, ge_safe - gs_snapped - avail_slack),
+                                max_search_s=min(3.5, max(0.5, avail_slack)),
+                                gap_only=True,
+                            )
+                        else:
+                            ge_snapped = ge_safe
+
+                        if (acc_dur + (ge_snapped - gs_snapped) + rem_after_this) < stitch_min_dur:
+                            ge_snapped = min(ge_safe, max(ge_snapped, gs_snapped + (stitch_min_dur - acc_dur - rem_after_this)))
+                        if ge_snapped > gs_snapped + 1.0:
+                            segs.append((round(gs_snapped, 2), round(ge_snapped, 2)))
+                            acc_dur += (ge_snapped - gs_snapped)
+                    else:
+                        take_len = max(stitch_min_dur - acc_dur, min(need_more, g_len))
+                        raw_take_e = math.floor(min(ge_safe, gs_snapped + take_len) * 100.0) / 100.0
+                        ge_snapped = (
+                            snap_stitch_end(
+                                gs_snapped, ge_safe, raw_take_e, words_seq_all,
+                                min_seg_dur=max(1.5, stitch_min_dur - acc_dur),
+                                max_search_s=4.0 if snap_strict else 2.0,
+                                gap_only=True,
+                            )
+                            if words_seq_all else raw_take_e
+                        )
+                        if (acc_dur + (ge_snapped - gs_snapped)) < stitch_min_dur:
+                            # Expand within free gap up to ge_safe to hit next clean sentence/pause >= stitch_min_dur
+                            ext_min_e = min(ge_safe, gs_snapped + (stitch_min_dur - acc_dur))
+                            ge_snapped = (
+                                snap_stitch_end(
+                                    gs_snapped, ge_safe, ext_min_e, words_seq_all,
+                                    min_seg_dur=max(1.5, stitch_min_dur - acc_dur),
+                                    max_search_s=2.5,
+                                    gap_only=True,
+                                )
+                                if words_seq_all else ext_min_e
+                            )
+                            if (acc_dur + (ge_snapped - gs_snapped)) < stitch_min_dur:
+                                ge_snapped = ext_min_e
+                        if (acc_dur + (ge_snapped - gs_snapped)) > max_dur:
+                            ge_snapped = min(ge_snapped, round(gs_snapped + (max_dur - acc_dur), 2))
+                        if ge_snapped > gs_snapped + 1.0:
+                            segs.append((round(gs_snapped, 2), round(ge_snapped, 2)))
+                            acc_dur += (ge_snapped - gs_snapped)
+                        break
+
+                sum_dur = round(sum(e - s for s, e in segs), 2)
+                if segs and (stitch_min_dur - 0.05) <= sum_dur <= max_dur:
+                    break
+
+            sum_dur = round(sum(e - s for s, e in segs), 2)
+            if not segs or sum_dur < (stitch_min_dur - 0.05) or sum_dur > max_dur:
+                break
+
+            short_idx = len(existing) + len(fallback_results) + 1
+            words_in_segs = [
+                w for w in valid_words
+                if any(s <= w["start"] and w["end"] <= e for s, e in segs)
+            ]
+            if words_in_segs:
+                first_w = words_in_segs[0]
+                first_delay = max(0.0, first_w["start"] - segs[0][0])
+                hook_text = " ".join([w["word"] for w in words_in_segs[:5]])
+                payoff_text = " ".join([w["word"] for w in words_in_segs[-5:]])
+                title = f"Stitched Arc {short_idx}: {hook_text[:28]}..."
+                reasoning = (
+                    f"Hook (0-5s): Opening speech '{hook_text[:25]}' at +{first_delay:.2f}s. "
+                    f"Escalation: Multi-segment narrative ({len(segs)} clean parts) avoiding sponsor breaks. "
+                    f"Payoff: Conclusion on '{payoff_text[-25:]}' ({sum_dur:.1f}s total)."
+                )
+            else:
+                first_delay = 0.10
+                title = f"Stitched Arc {short_idx}"
+                reasoning = (
+                    f"Multi-segment non-linear narrative stitched across {len(segs)} clean sub-intervals "
+                    f"({sum_dur:.1f}s total)."
+                )
+
+            fallback_results.append(ShortCandidate(
+                start_time_seconds=round(segs[0][0], 2),
+                duration_seconds=sum_dur,
+                title=title,
+                reasoning=reasoning,
+                framing_mode="SMART_PORTRAIT_PAN",
+                first_word_delay=round(first_delay, 2),
+                payoff_snapped=True,
+                segments=segs,
+            ))
+
         fallback_results.sort(key=lambda s: s.start_time_seconds)
         return fallback_results[:needed]
 
@@ -1448,7 +2256,8 @@ class EditorialEngine:
                             transcript_words: List[Any],
                             video_duration: float,
                             fps: float = 30.0,
-                            spatial_events: Optional[List[Any]] = None) -> List[ShortCandidate]:
+                            spatial_events: Optional[List[Any]] = None,
+                            defer_record: bool = False) -> List[ShortCandidate]:
         """End-to-end editorial selection pipeline.
 
         1. Build shot boundaries from scene changes
@@ -1464,6 +2273,8 @@ class EditorialEngine:
         """
         logger.info(f"Starting editorial engine for {video_path} ({video_duration:.1f}s)")
 
+        target_quota = getattr(self, "target_shorts", TARGET_SHORTS)
+
         # Step 0: Multi-Batch Extraction Memory
         excluded_intervals = get_excluded_intervals(video_path)
         if excluded_intervals:
@@ -1471,6 +2282,27 @@ class EditorialEngine:
                 f"Multi-Batch Memory: Loaded {len(excluded_intervals)} previously extracted "
                 f"intervals to exclude for '{os.path.basename(video_path)}'"
             )
+            if os.getenv("AETHER_ALLOW_MEMORY_WRAP", "0") == "1":
+                min_s = getattr(self, "min_start_time", MIN_START_TIME)
+                min_d = getattr(self, "min_duration", MIN_DURATION)
+                sp_ints = detect_sponsor_segments(transcript_words or [])
+                occ = [(max(min_s, a), min(video_duration, b)) for a, b in excluded_intervals]
+                occ.extend((max(min_s, s), min(video_duration, e)) for s, e, _ in sp_ints)
+                occ.sort()
+                cur_t = min_s
+                free_dur = 0.0
+                for a, b in occ:
+                    if a > cur_t and (a - cur_t) >= 4.0:
+                        free_dur += (a - cur_t)
+                    cur_t = max(cur_t, b)
+                if video_duration > cur_t and (video_duration - cur_t) >= 4.0:
+                    free_dur += (video_duration - cur_t)
+                if free_dur < target_quota * min_d:
+                    logger.warning(
+                        f"Extraction memory leaves only {free_dur:.1f}s (< {target_quota * min_d:.1f}s); "
+                        f"wrapping around under AETHER_ALLOW_MEMORY_WRAP=1."
+                    )
+                    excluded_intervals = []
 
         # Universal Video Content Profiling
         content_profile = classify_video_profile(
@@ -1496,7 +2328,6 @@ class EditorialEngine:
         # Step 2: Extract midpoint keyframes
         keyframes = self.extract_midpoint_keyframes(video_path, candidate_shots)
 
-        target_quota = getattr(self, "target_shorts", TARGET_SHORTS)
         valid_shorts: List[ShortCandidate] = []
 
         if not keyframes:
@@ -1512,7 +2343,7 @@ class EditorialEngine:
             for s in raw_fallbacks:
                 s.content_profile = content_profile
                 extract_beats_for_candidate(s, transcript_words, spatial_events or [])
-            if raw_fallbacks:
+            if raw_fallbacks and not defer_record:
                 record_extracted_batch(
                     video_path=video_path,
                     video_duration_seconds=video_duration,
@@ -1521,6 +2352,7 @@ class EditorialEngine:
                             "start_time_seconds": s.start_time_seconds,
                             "duration_seconds": s.duration_seconds,
                             "end_time_seconds": s.end_time_seconds,
+                            "segments": s.segments,
                             "title": s.title
                         }
                         for s in raw_fallbacks
@@ -1528,14 +2360,15 @@ class EditorialEngine:
                 )
             return raw_fallbacks
 
-        # Limit keyframes so transcript keeps most of the 3k-token budget
-        MAX_PROMPT_KEYFRAMES = 4
+        # Allow up to 12 keyframes across the larger 8k context window while keeping transcript readable
+        MAX_PROMPT_KEYFRAMES = 12
         if len(keyframes) > MAX_PROMPT_KEYFRAMES:
+            min_kf_start = getattr(self, "min_start_time", MIN_START_TIME)
             body_keyframes = [
                 kf for kf in keyframes
-                if kf["start_s"] >= MIN_START_TIME and kf["duration_s"] >= 1.5
+                if kf["start_s"] >= min_kf_start and kf["duration_s"] >= 1.5
             ]
-            selected_pool = body_keyframes if len(body_keyframes) >= 4 else keyframes
+            selected_pool = body_keyframes if len(body_keyframes) >= MAX_PROMPT_KEYFRAMES else keyframes
 
             if len(selected_pool) > MAX_PROMPT_KEYFRAMES:
                 step = len(selected_pool) / MAX_PROMPT_KEYFRAMES
@@ -1561,12 +2394,19 @@ class EditorialEngine:
             except Exception:
                 pass
 
+        sponsor_intervals = detect_sponsor_segments(transcript_words or [])
+        outro_intervals = detect_outro_segments(transcript_words or [], video_duration)
+        prompt_avoid: List[Tuple[float, float]] = list(excluded_intervals or [])
+        prompt_avoid.extend((sp_s, sp_e) for sp_s, sp_e, _ in sponsor_intervals)
+        prompt_avoid.extend((os_t, oe_t) for os_t, oe_t, _ in outro_intervals)
+
         messages = self.build_interleaved_prompt(
             keyframes,
             transcript_words,
             video_duration,
             content_profile=content_profile,
             heatmap_peaks=heatmap_peaks,
+            avoid_intervals=prompt_avoid or None,
         )
 
         # Step 4: Call vLLM
@@ -1578,7 +2418,7 @@ class EditorialEngine:
                 excluded_intervals=excluded_intervals
             )
         except Exception as e:
-            logger.warning(f"VLM inference unavailable/failed ({e}). Falling back to heuristic selection.")
+            logger.warning(f"VLM inference unavailable/failed ({type(e).__name__}: {e}). Falling back to heuristic selection.")
             valid_shorts = []
 
         # Step 5: Top up with fallback shorts if vLLM produced fewer than target quota
@@ -1605,7 +2445,7 @@ class EditorialEngine:
             )
 
         # Step 7: Record newly extracted batch into persistent extraction memory ledger
-        if valid_shorts:
+        if valid_shorts and not defer_record:
             record_extracted_batch(
                 video_path=video_path,
                 video_duration_seconds=video_duration,
@@ -1614,6 +2454,7 @@ class EditorialEngine:
                         "start_time_seconds": s.start_time_seconds,
                         "duration_seconds": s.duration_seconds,
                         "end_time_seconds": s.end_time_seconds,
+                        "segments": s.segments,
                         "title": s.title
                     }
                     for s in valid_shorts

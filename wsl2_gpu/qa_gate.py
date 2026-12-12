@@ -15,6 +15,9 @@ import logging
 import subprocess
 from typing import Dict, Any, List, Tuple, Optional
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from wsl2_gpu.media_tools import resolve_ffmpeg, probe_media_streams as mt_probe_media_streams
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("AetherQAGate")
 
@@ -38,19 +41,13 @@ class QAResult:
 
 
 def probe_media_streams(video_path: str) -> Optional[Dict[str, Any]]:
-    """Probes video and audio stream information via ffprobe."""
+    """Probes video and audio stream information via media_tools (ffprobe with PyAV fallback)."""
     if not os.path.exists(video_path):
         return None
     try:
-        cmd = [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration,size,bit_rate:stream=index,codec_type,codec_name,width,height,duration,nb_frames,r_frame_rate",
-            "-of", "json", video_path
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10)
-        return json.loads(res.stdout)
+        return mt_probe_media_streams(video_path)
     except Exception as e:
-        logger.error(f"ffprobe failed for {video_path}: {e}")
+        logger.error(f"Media stream probe failed for {video_path}: {e}")
         return None
 
 
@@ -70,11 +67,12 @@ def audit_framing_letterbox(video_path: str, duration: float, num_samples: int =
     collapsed_samples = 0
     total_audited = 0
 
+    ffmpeg_bin = resolve_ffmpeg()
     for ts in sample_timestamps:
         try:
             # Extract sample frame thumbnail to memory
             cmd = [
-                "ffmpeg", "-y", "-ss", f"{ts:.2f}",
+                ffmpeg_bin, "-y", "-ss", f"{ts:.2f}",
                 "-i", video_path, "-vframes", "1",
                 "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"
             ]

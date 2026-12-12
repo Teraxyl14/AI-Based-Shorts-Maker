@@ -410,7 +410,9 @@ class SubtitleCompositor:
         self._font = None
         self._font_active = None
         self._word_textures: Dict[str, np.ndarray] = {}  # word -> RGBA numpy array (normal variant)
+        self._word_baselines: Dict[Tuple[str, int], int] = {}
         self._strip_gpu_cache: Dict[Tuple[Any, ...], torch.Tensor] = {}
+        self._banner_gpu_cache: Dict[Tuple[int, str], torch.Tensor] = {}
         self._word_starts: List[float] = []
         self._word_ends: List[float] = []
         self._words: List[Any] = []
@@ -448,7 +450,9 @@ class SubtitleCompositor:
         self._word_starts = [_get_word_start(w) for w in words]
         self._word_ends = [_get_word_end(w) for w in words]
         self._word_textures.clear()
+        self._word_baselines.clear()
         self._strip_gpu_cache.clear()
+        self._banner_gpu_cache.clear()
 
         self._load_font()
 
@@ -477,6 +481,30 @@ class SubtitleCompositor:
     def _get_display_text(self, word: str) -> str:
         """Applies bicameral uppercasing to the word."""
         return word.upper() if _is_bicameral_text(word) else word
+
+    def _compute_baseline_in_img(self, word: str, font, fallback_h: int) -> int:
+        """Exact baseline y-coordinate inside _render_outlined_word output (accounts for -bbox_y0)."""
+        font_sz = int(getattr(font, "size", self.font_size))
+        cache_key = (word, font_sz)
+        cached = self._word_baselines.get(cache_key)
+        if cached is not None:
+            return cached
+        ascent = font.getmetrics()[0] if hasattr(font, "getmetrics") else int(round(fallback_h * 0.72))
+        bbox_y0 = 0
+        try:
+            from PIL import Image, ImageDraw, features
+            script = detect_script(word)
+            eff_font = _resolve_font_for_script(script, font_sz, fallback_font=font) if script in ("CJK", "ARABIC", "DEVANAGARI") else font
+            ascent = eff_font.getmetrics()[0] if hasattr(eff_font, "getmetrics") else ascent
+            direction = "rtl" if (script == "ARABIC" and features.check("raqm")) else None
+            draw = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
+            raw_bbox = draw.textbbox((0, 0), word, font=eff_font, stroke_width=STROKE_WIDTH, direction=direction)
+            bbox_y0 = int(raw_bbox[1])
+        except Exception:
+            pass
+        val = max(1, (STROKE_WIDTH + 8) - bbox_y0 + int(ascent))
+        self._word_baselines[cache_key] = val
+        return val
 
     def _premultiply_tensor(self, rgba: torch.Tensor) -> torch.Tensor:
         """Converts straight-alpha RGBA float32 tensor to premultiplied alpha."""
@@ -568,12 +596,13 @@ class SubtitleCompositor:
 
                 from PIL import Image
                 pil_w = Image.fromarray(word_img)
-                pop_w = max(1, int(round(word_img.shape[1] * (spring_scale / SCALE_POP_FACTOR))))
-                pop_h = max(1, int(round(word_img.shape[0] * (spring_scale / SCALE_POP_FACTOR))))
-                word_img = np.array(pil_w.resize((pop_w, pop_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+                ratio = spring_scale / SCALE_POP_FACTOR
+                pop_w = max(1, int(round(word_img.shape[1] * ratio)))
+                pop_h = max(1, int(round(word_img.shape[0] * ratio)))
+                word_img = np.array(pil_w.resize((pop_w, pop_h), Image.Resampling.BICUBIC), dtype=np.uint8)
 
-                ascent = active_font.getmetrics()[0] if hasattr(active_font, "getmetrics") else int(round(word_img.shape[0] * 0.72))
-                baseline_in_img = (STROKE_WIDTH + 8) + ascent
+                base_unscaled = self._compute_baseline_in_img(display_text, active_font, word_img.shape[0])
+                baseline_in_img = int(round(base_unscaled * ratio))
             else:
                 # Normal word — use cached texture or render
                 if display_text in self._word_textures:
@@ -583,8 +612,7 @@ class SubtitleCompositor:
                     word_img = _render_outlined_word(display_text, normal_font, fill_color=COLOR_NORMAL)
 
                 normal_font = resolve_font_for_text(display_text, self.font_size)
-                ascent = normal_font.getmetrics()[0] if hasattr(normal_font, "getmetrics") else int(round(word_img.shape[0] * 0.72))
-                baseline_in_img = (STROKE_WIDTH + 8) + ascent
+                baseline_in_img = self._compute_baseline_in_img(display_text, normal_font, word_img.shape[0])
 
             rendered_items.append({
                 "img": word_img,
@@ -602,8 +630,10 @@ class SubtitleCompositor:
         # Scale down if line width exceeds horizontal safe zone
         from PIL import Image
         max_safe_w = min(MAX_LINE_WIDTH, target_w - 40) if target_w > 40 else MAX_LINE_WIDTH
+        eff_space = space_width
         if total_width > max_safe_w and max_safe_w > 0:
             scale = max_safe_w / total_width
+            eff_space = max(2, int(round(space_width * scale)))
             scaled_items = []
             scaled_total_w = 0
             for item in rendered_items:
@@ -611,7 +641,7 @@ class SubtitleCompositor:
                 pil_w = Image.fromarray(wimg)
                 new_w = max(1, int(wimg.shape[1] * scale))
                 new_h = max(1, int(wimg.shape[0] * scale))
-                pil_resized = pil_w.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                pil_resized = pil_w.resize((new_w, new_h), Image.Resampling.BICUBIC)
                 arr = np.array(pil_resized, dtype=np.uint8)
                 scaled_items.append({
                     "img": arr,
@@ -619,9 +649,9 @@ class SubtitleCompositor:
                     "w": new_w,
                     "h": new_h,
                 })
-                scaled_total_w += new_w + int(space_width * scale)
+                scaled_total_w += new_w + eff_space
             rendered_items = scaled_items
-            total_width = scaled_total_w - int(space_width * scale)
+            total_width = scaled_total_w - eff_space
 
         # Baseline alignment: align word baselines to a uniform horizontal baseline
         max_baseline = max(item["baseline"] for item in rendered_items)
@@ -653,14 +683,15 @@ class SubtitleCompositor:
                 strip[y_paste:y_paste + paste_h, x_cursor:x_cursor + paste_w, :3] = blended_rgb.clip(0, 255).astype(np.uint8)
                 strip[y_paste:y_paste + paste_h, x_cursor:x_cursor + paste_w, 3:4] = blended_a.clip(0, 255).astype(np.uint8)
 
-            x_cursor += ww + space_width
+            x_cursor += ww + eff_space
 
         return strip
 
     def composite_frame(self, frame: torch.Tensor, timestamp: float,
                         words: List[Any],
                         target_w: int = 0, target_h: int = 0,
-                        baseline_y: Optional[float] = None) -> torch.Tensor:
+                        baseline_y: Optional[float] = None,
+                        clamp_safe_zone: bool = True) -> torch.Tensor:
         """Composites kinetic subtitle overlay onto a GPU-resident video frame.
 
         Uses premultiplied alpha Porter-Duff blending:
@@ -721,9 +752,12 @@ class SubtitleCompositor:
         else:
             y_center = int(round(target_h * SUBTITLE_Y_ANCHOR))
 
-        # Clamp vertical placement strictly within [0.60, 0.70] screen safe zone
+        # Clamp vertical placement strictly within [0.60, 0.70] screen safe zone when clamp_safe_zone=True
         y_ideal = y_center - strip_h // 2
-        y_start = max(y_min_safe, min(y_ideal, y_max_safe - strip_h))
+        if clamp_safe_zone:
+            y_start = max(y_min_safe, min(y_ideal, y_max_safe - strip_h))
+        else:
+            y_start = y_ideal
         y_start = max(0, min(y_start, target_h - strip_h))
         x_start = max(0, (target_w - strip_w) // 2)
 
@@ -785,8 +819,8 @@ class SubtitleCompositor:
         if strip is None:
             return None
 
-        strip_float = torch.from_numpy(strip.astype(np.float32) / 255.0).to(self._device)
-        strip_premul = self._premultiply_tensor(strip_float)
+        # strip is already premultiplied by _build_subtitle_strip (avoid double RGB * alpha^2 halo)
+        strip_premul = torch.from_numpy(strip.astype(np.float32) / 255.0).to(self._device)
         if len(self._strip_gpu_cache) > 256:
             self._strip_gpu_cache.clear()
         self._strip_gpu_cache[cache_key] = strip_premul
@@ -863,15 +897,18 @@ class SubtitleCompositor:
 
             line_w -= space_px
             x_cursor = max(20, (canvas_w - line_w) // 2)
+            word_baselines = [self._compute_baseline_in_img(lw, font, rw.shape[0]) for lw, rw in zip(line_words, rendered_words)]
+            max_line_base = max(word_baselines)
 
-            for w_img in rendered_words:
+            for w_img, w_base in zip(rendered_words, word_baselines):
                 wh, ww = w_img.shape[:2]
+                paste_y = y_cursor + (max_line_base - w_base)
                 paste_w = min(ww, canvas_w - x_cursor)
-                paste_h = min(wh, canvas.shape[0] - y_cursor)
+                paste_h = min(wh, canvas.shape[0] - paste_y)
 
-                if paste_w > 0 and paste_h > 0 and y_cursor < canvas.shape[0]:
+                if paste_w > 0 and paste_h > 0 and 0 <= paste_y < canvas.shape[0]:
                     src = w_img[:paste_h, :paste_w]
-                    dst = canvas[y_cursor:y_cursor + paste_h, x_cursor:x_cursor + paste_w]
+                    dst = canvas[paste_y:paste_y + paste_h, x_cursor:x_cursor + paste_w]
 
                     src_a = src[:, :, 3:4].astype(np.float32) / 255.0
                     blended_rgb = (src[:, :, :3].astype(np.float32) * src_a +
@@ -879,8 +916,8 @@ class SubtitleCompositor:
                     blended_a = (src[:, :, 3:4].astype(np.float32) +
                                  dst[:, :, 3:4].astype(np.float32) * (1.0 - src_a))
 
-                    canvas[y_cursor:y_cursor + paste_h, x_cursor:x_cursor + paste_w, :3] = blended_rgb.clip(0, 255).astype(np.uint8)
-                    canvas[y_cursor:y_cursor + paste_h, x_cursor:x_cursor + paste_w, 3:4] = blended_a.clip(0, 255).astype(np.uint8)
+                    canvas[paste_y:paste_y + paste_h, x_cursor:x_cursor + paste_w, :3] = blended_rgb.clip(0, 255).astype(np.uint8)
+                    canvas[paste_y:paste_y + paste_h, x_cursor:x_cursor + paste_w, 3:4] = blended_a.clip(0, 255).astype(np.uint8)
 
                 x_cursor += ww + space_px
 
@@ -968,8 +1005,14 @@ class SubtitleCompositor:
         if self._device is None:
             self._device = frame.device
 
-        banner_tensor = torch.from_numpy(banner_rgba.astype(np.float32) / 255.0).to(self._device)
-        banner_premul = self._premultiply_tensor(banner_tensor)
+        # Banner canvas is already premultiplied in build_top_hook_banner/build_bottom_punchline_banner
+        b_key = (id(banner_rgba), str(self._device))
+        banner_premul = self._banner_gpu_cache.get(b_key)
+        if banner_premul is None:
+            banner_premul = torch.from_numpy(banner_rgba.astype(np.float32) / 255.0).to(self._device)
+            if len(self._banner_gpu_cache) > 16:
+                self._banner_gpu_cache.clear()
+            self._banner_gpu_cache[b_key] = banner_premul
 
         b_rgb = banner_premul[:, :, :3]
         b_alpha = banner_premul[:, :, 3:4]

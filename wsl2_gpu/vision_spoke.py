@@ -12,8 +12,10 @@ from typing import List, Tuple, Optional
 
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from shared.paths import MODEL_CACHE_DIR, configure_m_drive_isolation
 from shared.schemas import SceneChange, SpatialEvent
 from shared.nats_subjects import VIDEO_INGEST, METADATA_VISION
+from wsl2_gpu.media_tools import resolve_ffmpeg, probe_media_streams
 
 logger = logging.getLogger("AetherVisionSpoke")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -25,11 +27,20 @@ POSE_SAMPLE_INTERVAL = 0.5
 # Scene change detection threshold (histogram diff)
 SCENE_CHANGE_THRESHOLD = 0.35
 
+# Background/fixture COCO classes that are NEVER small hand-held demonstration items
+NON_HOLDABLE_BACKGROUND_LABELS = frozenset({
+    "traffic light", "potted plant", "chair", "couch", "bed", "dining table",
+    "microwave", "oven", "refrigerator", "sink", "toilet", "bench", "clock",
+    "vase", "fire hydrant", "stop sign", "parking meter", "tv", "monitor",
+    "synthetic_wrist_roi", "saliency", "person", "human",
+})
+
 # ─── Hand-Object Proximity & Demonstration ROI Helpers ──────────────────────
 
 def compute_wrist_object_proximity(
     wrist_keypoints: List[Tuple[float, float, float]],
-    object_bbox: Tuple[float, float, float, float]
+    object_bbox: Tuple[float, float, float, float],
+    x_aspect_scale: float = 1.0,
 ) -> Tuple[float, int]:
     """Computes minimum Euclidean distance between left/right wrist keypoints and object bbox center.
 
@@ -49,8 +60,8 @@ def compute_wrist_object_proximity(
         if len(kp) >= 2:
             kx, ky = kp[0], kp[1]
             conf = kp[2] if len(kp) >= 3 else 1.0
-            if conf > 0.2 and (kx > 0.01 or ky > 0.01):
-                d = math.sqrt((cx - kx) ** 2 + (cy - ky) ** 2)
+            if conf >= 0.35 and (abs(kx) > 1e-4 or abs(ky) > 1e-4):
+                d = math.sqrt(((cx - kx) * x_aspect_scale) ** 2 + (cy - ky) ** 2)
                 if d < min_dist:
                     min_dist = d
                     nearest_wrist = idx
@@ -70,15 +81,27 @@ def associate_hand_object_proximity(
         key = ev.frame_idx if ev.frame_idx != 0 else round(ev.timestamp, 2)
         frames_dict.setdefault(key, []).append(ev)
 
+    aspect_scale = (16.0 / 9.0) if proximity_threshold is None else 1.0
     for key, evs in frames_dict.items():
         person_events = [e for e in evs if e.label == "person" and e.keypoints]
-        obj_events = [e for e in evs if e.label != "person" and e.label != "saliency"]
+        obj_events = [
+            e for e in evs
+            if str(e.label).lower().strip() not in NON_HOLDABLE_BACKGROUND_LABELS
+            and float(getattr(e, "confidence", 1.0)) >= 0.40
+        ]
 
         for obj in obj_events:
+            _, _, w, h = obj.bbox
+            if math.isnan(w) or math.isnan(h):
+                continue
+            if proximity_threshold is not None:
+                thresh = proximity_threshold
+            elif math.isinf(w) or math.isinf(h):
+                thresh = float("inf")
+            else:
+                thresh = min(max(max(w, h) * 0.65, 0.18), 0.26)
             for p in person_events:
-                dist, _ = compute_wrist_object_proximity(p.keypoints, obj.bbox)
-                _, _, w, h = obj.bbox
-                thresh = proximity_threshold if proximity_threshold is not None else max(max(w, h) * 1.2, 0.18)
+                dist, _ = compute_wrist_object_proximity(p.keypoints, obj.bbox, x_aspect_scale=aspect_scale)
                 if dist < thresh:
                     obj.action_label = "held_product"
                     break
@@ -112,28 +135,37 @@ def generate_synthetic_demonstration_roi(
 
     is_demo = gesture in ("pointing", "waving", "demonstrating", "holding", "leaning_forward")
 
-    l_shoulder_y = kps[5][1]
-    r_shoulder_y = kps[6][1]
-    shoulder_y = (l_shoulder_y + r_shoulder_y) / 2.0
-    l_hip_y = kps[11][1]
-    r_hip_y = kps[12][1]
-    hip_y = (l_hip_y + r_hip_y) / 2.0
+    def _kp_valid(kp, min_conf: float = 0.35) -> bool:
+        if len(kp) < 2:
+            return False
+        c = kp[2] if len(kp) >= 3 else 1.0
+        return c >= min_conf and (abs(kp[0]) > 1e-4 or abs(kp[1]) > 1e-4)
 
-    l_active = (l_wrist[1] < hip_y + 0.05 and l_wrist[1] > shoulder_y - 0.20 and (len(l_wrist) < 3 or l_wrist[2] > 0.3))
-    r_active = (r_wrist[1] < hip_y + 0.05 and r_wrist[1] > shoulder_y - 0.20 and (len(r_wrist) < 3 or r_wrist[2] > 0.3))
+    if not (_kp_valid(l_wrist) or _kp_valid(r_wrist)):
+        return None
+
+    sh_ok = _kp_valid(kps[5], 0.25) and _kp_valid(kps[6], 0.25)
+    hip_ok = _kp_valid(kps[11], 0.25) and _kp_valid(kps[12], 0.25)
+    shoulder_y = ((kps[5][1] + kps[6][1]) / 2.0) if sh_ok else 0.35
+    hip_y = ((kps[11][1] + kps[12][1]) / 2.0) if hip_ok else (shoulder_y + 0.35)
+
+    l_active = _kp_valid(l_wrist) and sh_ok and hip_ok and (shoulder_y - 0.20 < l_wrist[1] < hip_y + 0.05)
+    r_active = _kp_valid(r_wrist) and sh_ok and hip_ok and (shoulder_y - 0.20 < r_wrist[1] < hip_y + 0.05)
 
     if not is_demo and not (l_active or r_active):
         return None
 
-    # Select the most active wrist
+    # Select the most active valid wrist
     if l_active and r_active:
         chosen_wrist = l_wrist if l_wrist[1] < r_wrist[1] else r_wrist
     elif l_active:
         chosen_wrist = l_wrist
     elif r_active:
         chosen_wrist = r_wrist
+    elif _kp_valid(l_wrist):
+        chosen_wrist = l_wrist
     else:
-        chosen_wrist = l_wrist if (len(l_wrist) >= 3 and l_wrist[2] > 0) else r_wrist
+        chosen_wrist = r_wrist
 
     cx = max(0.15, min(0.85, chosen_wrist[0]))
     cy = max(0.20, min(0.80, chosen_wrist[1]))
@@ -142,7 +174,7 @@ def generate_synthetic_demonstration_roi(
     return SpatialEvent(
         timestamp=person_event.timestamp,
         frame_idx=person_event.frame_idx,
-        track_id=200 + person_event.track_id,
+        track_id=200000 + person_event.track_id,
         label="synthetic_wrist_roi",
         bbox=synth_bbox,
         confidence=0.50,
@@ -170,6 +202,7 @@ class VisionSpoke:
         if self.yolo_model is not None:
             return
 
+        configure_m_drive_isolation()
         import torch
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         logger.info(f"Vision Spoke using device: {self.device}")
@@ -178,16 +211,16 @@ class VisionSpoke:
         configured_pose = os.getenv("SPATIAL_TRACKER_MODEL", "yolo11s-pose").strip() or "yolo11s-pose"
         pose_filename = configured_pose if configured_pose.endswith(".pt") else f"{configured_pose}.pt"
         logger.info(f"Loading primary human tracker model ({pose_filename})...")
-        pose_path = os.path.join("./data/models", pose_filename)
+        pose_path = os.path.join(MODEL_CACHE_DIR, pose_filename)
         try:
             from ultralytics import YOLO
-            os.makedirs("./data/models", exist_ok=True)
+            os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
             if os.path.exists(pose_path):
                 self.yolo_pose_model = YOLO(pose_path)
             elif os.path.exists(pose_filename):
                 self.yolo_pose_model = YOLO(pose_filename)
-            elif os.path.exists("./data/models/yolo11s-pose.pt"):
-                self.yolo_pose_model = YOLO("./data/models/yolo11s-pose.pt")
+            elif os.path.exists(os.path.join(MODEL_CACHE_DIR, "yolo11s-pose.pt")):
+                self.yolo_pose_model = YOLO(os.path.join(MODEL_CACHE_DIR, "yolo11s-pose.pt"))
             else:
                 self.yolo_pose_model = YOLO(configured_pose)
             logger.info(f"Primary tracker model ({pose_filename}) loaded successfully.")
@@ -205,14 +238,14 @@ class VisionSpoke:
         t0 = time.perf_counter()
         try:
             from ultralytics import YOLO
-            if os.path.exists("./data/models/yolo11s.pt"):
-                self.yoloe_model = YOLO("./data/models/yolo11s.pt")
+            if os.path.exists(os.path.join(MODEL_CACHE_DIR, "yolo11s.pt")):
+                self.yoloe_model = YOLO(os.path.join(MODEL_CACHE_DIR, "yolo11s.pt"))
             elif os.path.exists("yolo11s.pt"):
                 self.yoloe_model = YOLO("yolo11s.pt")
-            elif os.path.exists("./data/models/yoloe26s.pt"):
-                self.yoloe_model = YOLO("./data/models/yoloe26s.pt")
-            elif os.path.exists("./data/models/yolov8s.pt"):
-                self.yoloe_model = YOLO("./data/models/yolov8s.pt")
+            elif os.path.exists(os.path.join(MODEL_CACHE_DIR, "yoloe26s.pt")):
+                self.yoloe_model = YOLO(os.path.join(MODEL_CACHE_DIR, "yoloe26s.pt"))
+            elif os.path.exists(os.path.join(MODEL_CACHE_DIR, "yolov8s.pt")):
+                self.yoloe_model = YOLO(os.path.join(MODEL_CACHE_DIR, "yolov8s.pt"))
             elif os.path.exists("yolov8s.pt"):
                 self.yoloe_model = YOLO("yolov8s.pt")
             else:
@@ -234,31 +267,16 @@ class VisionSpoke:
 
 
     def _get_video_info(self, source_path: str) -> tuple:
-        """Returns (duration, fps, width, height) via ffprobe."""
+        """Returns (duration, fps, width, height) via media_tools."""
         try:
-            result = subprocess.run([
-                "ffprobe", "-v", "quiet",
-                "-show_entries", "format=duration",
-                "-show_entries", "stream=r_frame_rate,width,height",
-                "-select_streams", "v:0",
-                "-of", "json",
-                source_path
-            ], capture_output=True, text=True)
-            data = json.loads(result.stdout)
-
-            duration = float(data.get("format", {}).get("duration", 300.0))
-            stream = data.get("streams", [{}])[0]
-            width = int(stream.get("width", 1920))
-            height = int(stream.get("height", 1080))
-            fps_str = stream.get("r_frame_rate", "30/1")
-            if "/" in fps_str:
-                num, den = fps_str.split("/")
-                fps = float(num) / float(den)
-            else:
-                fps = float(fps_str)
+            info = probe_media_streams(source_path)
+            duration = float(info.get("duration") or 300.0)
+            fps = float(info.get("fps") or 30.0)
+            width = int(info.get("width") or 1920)
+            height = int(info.get("height") or 1080)
             return duration, fps, width, height
         except Exception as e:
-            logger.warning(f"ffprobe failed: {e}. Using defaults.")
+            logger.warning(f"Media probe failed: {e}. Using defaults.")
             return 300.0, 30.0, 1920, 1080
 
     @staticmethod
@@ -322,7 +340,7 @@ class VisionSpoke:
         try:
             sample_fps = 2.0
             extract_cmd = [
-                "ffmpeg", "-y",
+                resolve_ffmpeg(), "-y",
                 "-i", source_path,
                 "-vf", f"fps={sample_fps},scale=320:180",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -366,6 +384,34 @@ class VisionSpoke:
         logger.info(f"Scene detection complete in {elapsed:.2f}s. Found {len(scene_changes)} scene changes.")
         return scene_changes
 
+    @staticmethod
+    def _detect_screen_ui_frame(frame_np) -> bool:
+        """Detects fullscreen webpages, spec sheets, slides, or code UI via rectilinear edge + flat background stats."""
+        try:
+            import numpy as np
+            small = frame_np[::4, ::4].astype(np.float32) / 255.0
+            gray = 0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]
+            dx = np.abs(gray[:, 1:] - gray[:, :-1])
+            dy = np.abs(gray[1:, :] - gray[:-1, :])
+            flat_ratio = float(((dx[:-1, :] < 0.012) & (dy[:, :-1] < 0.012)).mean())
+            row_edges = float((dy.mean(axis=1) > 0.04).mean())
+            col_edges = float((dx.mean(axis=0) > 0.04).mean())
+            # White/light webpages or clean dark UIs have high flat background + crisp horizontal/vertical dividers
+            lum_bright = float((gray > 0.85).mean())
+            lum_dark = float((gray < 0.15).mean())
+            return flat_ratio > 0.78 and (lum_bright > 0.35 or lum_dark > 0.45) and (row_edges > 0.02 or col_edges > 0.02)
+        except Exception:
+            return False
+
+    def _reset_trackers(self) -> None:
+        """Resets ByteTrack predictor state between videos to stop track-ID bloat across jobs."""
+        for m in (getattr(self, "yolo_pose_model", None), getattr(self, "yoloe_model", None)):
+            if m is not None and m != "mock" and hasattr(m, "predictor") and m.predictor is not None:
+                try:
+                    m.predictor = None
+                except Exception:
+                    pass
+
     def _process_yolo_frame(
         self,
         frame_np,
@@ -377,23 +423,24 @@ class VisionSpoke:
         is_stage_perf: bool,
         spatial_events: List[SpatialEvent],
     ) -> None:
-        """Runs Tier 1 Pose + Tier 2 Object + Tier 3 Saliency on a single decoded frame."""
-        import torch
-        import kornia
+        """Runs Tier 1 Pose + Tier 2 Object + Screen UI + Saliency on a single decoded RGB frame."""
+        import numpy as np
 
         detected = False
         frame_events: List[SpatialEvent] = []
+        # Ultralytics expects BGR numpy arrays; FFmpeg decoded rgb24.
+        frame_bgr = np.ascontiguousarray(frame_np[:, :, ::-1])
 
         if getattr(self, 'yolo_pose_model', "mock") != "mock":
             try:
                 try:
                     pose_results = self.yolo_pose_model.track(
-                        frame_np, persist=True, tracker="bytetrack.yaml",
-                        classes=[0], verbose=False, conf=0.3
+                        frame_bgr, persist=True, tracker="bytetrack.yaml",
+                        classes=[0], verbose=False, conf=0.35
                     )
                 except Exception:
                     pose_results = self.yolo_pose_model(
-                        frame_np, classes=[0], verbose=False, conf=0.3
+                        frame_bgr, classes=[0], verbose=False, conf=0.35
                     )
 
                 if pose_results and len(pose_results) > 0 and pose_results[0].boxes is not None and len(pose_results[0].boxes) > 0:
@@ -437,11 +484,11 @@ class VisionSpoke:
             try:
                 try:
                     obj_results = self.yoloe_model.track(
-                        frame_np, persist=True, tracker="bytetrack.yaml",
-                        verbose=False, conf=0.25
+                        frame_bgr, persist=True, tracker="bytetrack.yaml",
+                        verbose=False, conf=0.35
                     )
                 except Exception:
-                    obj_results = self.yoloe_model(frame_np, verbose=False, conf=0.25)
+                    obj_results = self.yoloe_model(frame_bgr, verbose=False, conf=0.35)
 
                 if obj_results and len(obj_results) > 0 and obj_results[0].boxes is not None and len(obj_results[0].boxes) > 0:
                     obj_boxes = obj_results[0].boxes.xywhn.cpu().numpy()
@@ -460,7 +507,7 @@ class VisionSpoke:
                         if getattr(self, 'yolo_pose_model', "mock") != "mock" and label.lower() in ("person", "human"):
                             continue
                         bbox = tuple(float(v) for v in obj_boxes[j])
-                        tid = (100 + obj_track_ids[j]) if obj_track_ids and j < len(obj_track_ids) else (100 + j)
+                        tid = (100000 + obj_track_ids[j]) if obj_track_ids and j < len(obj_track_ids) else (100000 + j)
                         ev = SpatialEvent(
                             timestamp=timestamp,
                             frame_idx=int(timestamp * fps),
@@ -476,11 +523,29 @@ class VisionSpoke:
             except Exception as e:
                 logger.warning(f"Object detection error at frame {frame_idx}: {e}")
 
+        has_dominant_person = any(
+            e.label == "person" and e.confidence >= 0.45 and (e.bbox[2] * e.bbox[3]) >= 0.06
+            for e in frame_events
+        )
+        if (not has_dominant_person) and self._detect_screen_ui_frame(frame_np):
+            screen_ev = SpatialEvent(
+                timestamp=timestamp,
+                frame_idx=int(timestamp * fps),
+                track_id=900000,
+                label="screen",
+                bbox=(0.5, 0.5, 1.0, 1.0),
+                confidence=0.85,
+                keypoints=[],
+            )
+            frame_events.append(screen_ev)
+            spatial_events.append(screen_ev)
+            detected = True
+
         if frame_events:
             associate_hand_object_proximity(frame_events)
 
         if not is_stage_perf:
-            for p_ev in [e for e in frame_events if e.label == "person"]:
+            for p_ev in [e for e in frame_events if e.label == "person" and e.action_label in ("pointing", "waving", "demonstrating", "holding")]:
                 existing_objs = [e for e in frame_events if e.label != "person"]
                 synth_roi = generate_synthetic_demonstration_roi(p_ev, existing_objs)
                 if synth_roi is not None:
@@ -489,8 +554,6 @@ class VisionSpoke:
                     detected = True
 
         if not detected:
-            frame_tensor = torch.from_numpy(frame_np.copy()).unsqueeze(0).permute(0, 3, 1, 2).float().to(self.device) / 255.0
-            _ = kornia.color.rgb_to_grayscale(frame_tensor)
             spatial_events.append(SpatialEvent(
                 timestamp=timestamp,
                 frame_idx=int(timestamp * fps),
@@ -521,6 +584,7 @@ class VisionSpoke:
                 source_path, duration, fps, content_profile=content_profile
             )
 
+        self._reset_trackers()
         scene_changes: List[SceneChange] = []
         spatial_events: List[SpatialEvent] = []
         effective_interval = 1.0 if duration > 3600.0 else POSE_SAMPLE_INTERVAL
@@ -538,7 +602,7 @@ class VisionSpoke:
 
         try:
             extract_cmd = [
-                "ffmpeg", "-y",
+                resolve_ffmpeg(), "-y",
                 "-i", source_path,
                 "-vf", f"fps={sample_fps},scale={frame_w}:{frame_h}",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -602,6 +666,7 @@ class VisionSpoke:
         content_profile: Optional[str] = None,
     ) -> List[SpatialEvent]:
         """Runs 3-tier tracking hierarchy (YOLO11s-Pose primary + ByteTrack, YOLO object detector, Saliency)."""
+        self._reset_trackers()
         spatial_events = []
         logger.info(f"Running 3-tier spatial detection (sampling every {POSE_SAMPLE_INTERVAL}s)...")
         t0 = time.perf_counter()
@@ -640,7 +705,7 @@ class VisionSpoke:
             frame_w, frame_h = 960, 540
             frame_size = frame_w * frame_h * 3
             extract_cmd = [
-                "ffmpeg", "-y",
+                resolve_ffmpeg(), "-y",
                 "-i", source_path,
                 "-vf", f"fps={sample_fps},scale={frame_w}:{frame_h}",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -688,36 +753,30 @@ class VisionSpoke:
 
     @staticmethod
     def _classify_gesture(keypoints: list) -> str:
-        """Simple heuristic gesture classification from COCO 17-point skeleton.
-
-        Keypoint indices: 0=nose, 5=left_shoulder, 6=right_shoulder,
-        9=left_wrist, 10=right_wrist, 11=left_hip, 12=right_hip
-        """
+        """Confidence-gated gesture classification from COCO 17-point skeleton."""
         try:
             if len(keypoints) < 17:
                 return "unknown"
 
-            nose_y = keypoints[0][1]
-            l_wrist_y = keypoints[9][1]
-            r_wrist_y = keypoints[10][1]
-            l_shoulder_y = keypoints[5][1]
-            r_shoulder_y = keypoints[6][1]
+            def _ok(idx: int, min_conf: float = 0.35) -> bool:
+                kp = keypoints[idx]
+                c = kp[2] if len(kp) >= 3 else 1.0
+                return c >= min_conf and (abs(kp[0]) > 1e-4 or abs(kp[1]) > 1e-4)
 
-            # Hands raised above shoulders → pointing/waving
-            if l_wrist_y < l_shoulder_y - 0.05 or r_wrist_y < r_shoulder_y - 0.05:
-                if abs(keypoints[9][0] - keypoints[10][0]) > 0.3:
+            l_ok = _ok(9) and _ok(5)
+            r_ok = _ok(10) and _ok(6)
+            if (l_ok and keypoints[9][1] < keypoints[5][1] - 0.05) or (r_ok and keypoints[10][1] < keypoints[6][1] - 0.05):
+                if l_ok and r_ok and abs(keypoints[9][0] - keypoints[10][0]) > 0.30:
                     return "pointing"
                 return "waving"
 
-            # Leaning forward: nose closer to shoulders due to forward tilt foreshortening
-            l_hip_y = keypoints[11][1]
-            r_hip_y = keypoints[12][1]
-            hip_center_y = (l_hip_y + r_hip_y) / 2
-            shoulder_center_y = (l_shoulder_y + r_shoulder_y) / 2
-            torso_len = hip_center_y - shoulder_center_y
-            head_offset = shoulder_center_y - nose_y
-            if torso_len > 0 and 0 < head_offset <= torso_len * 0.40:
-                return "leaning_forward"
+            if _ok(0) and _ok(5) and _ok(6) and _ok(11) and _ok(12):
+                hip_center_y = (keypoints[11][1] + keypoints[12][1]) / 2.0
+                shoulder_center_y = (keypoints[5][1] + keypoints[6][1]) / 2.0
+                torso_len = hip_center_y - shoulder_center_y
+                head_offset = shoulder_center_y - keypoints[0][1]
+                if torso_len > 0.05 and 0 < head_offset <= torso_len * 0.40:
+                    return "leaning_forward"
 
             return "standing"
         except (IndexError, TypeError):

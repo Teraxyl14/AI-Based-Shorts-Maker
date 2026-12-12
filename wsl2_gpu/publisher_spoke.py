@@ -20,10 +20,20 @@ from typing import Dict, Any, Optional, List, Union, Tuple
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("AetherPublisherSpoke")
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.environ.get("AETHER_DATA_DIR") or os.path.join(BASE_DIR, "data")
-AUTH_DIR = os.path.join(DATA_DIR, "auth")
-HISTORY_FILE = os.path.join(DATA_DIR, "publication_history.json")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.paths import (
+    DATA_DIR as _SHARED_DATA_DIR,
+    AUTH_DIR as _SHARED_AUTH_DIR,
+    PUBLICATION_HISTORY_PATH,
+)
+
+BASE_DIR = _REPO_ROOT
+DATA_DIR = _SHARED_DATA_DIR
+AUTH_DIR = _SHARED_AUTH_DIR
+HISTORY_FILE = PUBLICATION_HISTORY_PATH
 TOKEN_FILE = os.path.join(AUTH_DIR, "youtube_token.json")
 CLIENT_SECRETS_FILE = os.path.join(AUTH_DIR, "client_secrets.json")
 

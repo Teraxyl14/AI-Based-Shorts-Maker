@@ -445,3 +445,51 @@ class SyndicationPackage(BaseModel):
     instagram_reels: Dict[str, Any] = Field(default_factory=dict)
     validation_warnings: List[str] = Field(default_factory=list)
 
+
+# ─── Division 1: From-Scratch 1-Minute 9:16 Narrative Schemas ────────────────
+
+class GenerativeShotSpec(BaseModel):
+    """Single shot specification for Division 1 from-scratch narrative video."""
+    shot_id: int = Field(..., ge=1, description="1-based shot index")
+    camera_direction: str = Field(..., description="Visual/camera prompt for this shot")
+    dialogue: str = Field(default="", description="Spoken narration or dialogue for this shot")
+    duration_sec: float = Field(default=5.8, gt=0.0, description="Post-trim target shot duration in seconds")
+    raw_frames: int = Field(default=97, ge=17, description="Raw diffusion frames (4k+1) before tail trim")
+    trim_tail_frames: int = Field(default=4, ge=0, description="Trailing frames trimmed to avoid drift")
+    style_tags: Optional[str] = Field(default=None, description="Shot-level style modifier")
+    negative_prompt: Optional[str] = Field(default=None, description="Shot-level negative prompt")
+
+
+class GenerativeStoryRequest(BaseModel):
+    """Request payload for POST /api/generative/story and NATS generative.story."""
+    topic: str = Field(..., min_length=1, description="Narrative premise or topic")
+    genre: str = Field(default="SCI_FI", description="Narrative genre preset or label")
+    style: Optional[str] = Field(default=None, description="Arbitrary visual/narrative style description")
+    narrative_mode: str = Field(default="STORYTELLER", description="Narration mode (e.g. STORYTELLER, DOCUMENTARY)")
+    num_shots: Optional[int] = Field(default=None, ge=1, le=20, description="Optional explicit shot count override")
+    target_duration_sec: float = Field(default=60.0, ge=10.0, le=120.0, description="Target total duration in seconds (~60s)")
+    job_id: Optional[str] = Field(default=None, description="Optional caller-assigned job identifier")
+
+
+class GenerativeStoryStatus(BaseModel):
+    """Live progress and output contract for Division 1 narrative generation."""
+    status: Literal["idle", "queued", "processing", "completed", "failed"] = Field(default="idle")
+    job_id: Optional[str] = Field(default=None)
+    story_title: str = Field(default="")
+    genre: str = Field(default="SCI_FI")
+    style: Optional[str] = Field(default=None)
+    narrative_mode: str = Field(default="STORYTELLER")
+    target_duration_sec: float = Field(default=60.0)
+    current_shot: int = Field(default=0)
+    total_shots: int = Field(default=0)
+    current_stage: str = Field(default="idle")
+    master_video_path: Optional[str] = Field(default=None)
+    video_url: Optional[str] = Field(default=None)
+    thumbnail_url: Optional[str] = Field(default=None)
+    scene_clips: List[str] = Field(default_factory=list)
+    shots: List[Dict[str, Any]] = Field(default_factory=list)
+    elapsed_seconds: float = Field(default=0.0)
+    recent_logs: List[str] = Field(default_factory=list)
+    error: Optional[str] = Field(default=None)
+
+

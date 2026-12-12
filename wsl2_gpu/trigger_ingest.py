@@ -4,9 +4,9 @@ Project Aether — Manual Ingest Trigger (Container-Internal)
 Publishes a video.ingest event to NATS JetStream from inside the
 orchestrator container.
 
-Usage (inside container):
+Usage (inside container or host):
     python wsl2_gpu/trigger_ingest.py <path_to_video>
-    python wsl2_gpu/trigger_ingest.py               # defaults to /data/input_videos/input.mp4
+    python wsl2_gpu/trigger_ingest.py               # defaults to INPUT_VIDEOS_DIR/input.mp4
 """
 import asyncio
 import hashlib
@@ -15,6 +15,13 @@ import os
 import sys
 import time
 from typing import Optional
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.nats_subjects import VIDEO_INGEST
+from shared.paths import INPUT_VIDEOS_DIR
 
 import nats
 
@@ -30,7 +37,7 @@ async def trigger_ingest(
 ) -> dict:
     """Publishes a video.ingest event with full pipeline configuration to NATS JetStream."""
     resolved_count = int(target_shorts_count or os.getenv("AETHER_TARGET_SHORTS", 4))
-    resolved_framing = str(framing_mode or os.getenv("AETHER_FRAMING_MODE", "CINEMATIC_3ZONE_916"))
+    resolved_framing = str(framing_mode or os.getenv("AETHER_FRAMING_MODE", "AUTO"))
     resolved_profile = str(content_profile or os.getenv("AETHER_CONTENT_PROFILE", "AUTO"))
     resolved_persona = str(vlm_persona or os.getenv("AETHER_VLM_PERSONA", "VIRAL_HOOK"))
     resolved_lang = str(whisper_language or os.getenv("AETHER_WHISPER_LANGUAGE", "auto"))
@@ -57,7 +64,7 @@ async def trigger_ingest(
         dedup_seed = f"{os.path.basename(source_path)}:{bucket}"
         msg_id = hashlib.md5(dedup_seed.encode("utf-8")).hexdigest()
         await js.publish(
-            "video.ingest",
+            VIDEO_INGEST,
             json.dumps(payload).encode("utf-8"),
             headers={"Nats-Msg-Id": msg_id},
         )
@@ -75,9 +82,9 @@ async def main():
     elif len(sys.argv) > 1:
         source_path = " ".join(sys.argv[1:])
     else:
-        source_path = "/data/input_videos/input.mp4"
+        source_path = os.path.join(INPUT_VIDEOS_DIR, "input.mp4")
 
-    nats_url = os.getenv("NATS_URL", "nats://nats:4222")
+    nats_url = os.getenv("NATS_URL", "nats://localhost:4222")
     await trigger_ingest(
         nats_url=nats_url,
         source_path=source_path,

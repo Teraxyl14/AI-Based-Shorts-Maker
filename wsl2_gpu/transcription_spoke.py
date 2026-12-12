@@ -13,8 +13,10 @@ import nats
 from nats.js.api import ConsumerConfig
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from shared.paths import MODEL_CACHE_DIR, configure_m_drive_isolation
 from shared.schemas import WordTimestamp, SpeakerTurn, AudioTranscriptionResult
 from shared.nats_subjects import VIDEO_INGEST, METADATA_AUDIO
+from wsl2_gpu.media_tools import run_ffmpeg
 
 logger = logging.getLogger("AetherTranscriptionSpoke")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -228,6 +230,7 @@ class TranscriptionSpoke:
         if self.transcriber is not None:
             return
 
+        configure_m_drive_isolation()
         logger.info("Verifying ASR transcription pipeline backend on CUDA...")
         t0 = time.perf_counter()
         try:
@@ -237,12 +240,12 @@ class TranscriptionSpoke:
             compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8_float16") if device == "cuda" else "int8"
             model_id = os.getenv("WHISPER_MODEL", "large-v3-turbo")
             try:
-                self.whisper_model = WhisperModel(model_id, device=device, compute_type=compute_type, download_root="/data/models")
+                self.whisper_model = WhisperModel(model_id, device=device, compute_type=compute_type, download_root=MODEL_CACHE_DIR)
             except Exception:
                 try:
-                    self.whisper_model = WhisperModel("medium", device=device, compute_type=compute_type, download_root="/data/models")
+                    self.whisper_model = WhisperModel("medium", device=device, compute_type=compute_type, download_root=MODEL_CACHE_DIR)
                 except Exception:
-                    self.whisper_model = WhisperModel("base", device=device, compute_type=compute_type, download_root="/data/models")
+                    self.whisper_model = WhisperModel("base", device=device, compute_type=compute_type, download_root=MODEL_CACHE_DIR)
             self.transcriber = "faster_whisper"
             elapsed = time.perf_counter() - t0
             logger.info(f"faster-whisper backend initialized in {elapsed:.2f}s")
@@ -260,22 +263,20 @@ class TranscriptionSpoke:
             self.transcriber = "mock"
 
     def extract_audio(self, video_path: str) -> str:
-        """Extracts mono 16kHz WAV from video using ffmpeg."""
+        """Extracts mono 16kHz WAV from video using media_tools."""
         base, _ = os.path.splitext(video_path)
         audio_path = f"{base}_temp_audio.wav"
         logger.info(f"Extracting audio from {video_path} to {audio_path}...")
 
-        cmd = [
-            "ffmpeg", "-y",
+        run_ffmpeg([
+            "-y",
             "-i", video_path,
             "-vn",
             "-acodec", "pcm_s16le",
             "-ar", str(SAMPLE_RATE),
             "-ac", "1",
             audio_path
-        ]
-
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], check=True)
         return audio_path
 
     def diarize_audio(
@@ -498,7 +499,7 @@ class TranscriptionSpoke:
                         backend="ct2",
                         language=TARGET_LANGUAGE if TARGET_LANGUAGE != "auto" else None,
                         return_alignments=True,
-                        cache_dir="/data/models",
+                        cache_dir=MODEL_CACHE_DIR,
                         device="cuda"
                     )
 

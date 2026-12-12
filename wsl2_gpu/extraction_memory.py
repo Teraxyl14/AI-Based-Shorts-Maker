@@ -6,17 +6,24 @@ Enables processing 2-hour+ feature films and long-form podcasts to produce
 """
 
 import os
+import sys
 import json
 import time
 import hashlib
 import logging
 from typing import Dict, Any, List, Tuple, Optional
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.paths import DATA_DIR as _SHARED_DATA_DIR, EXTRACTION_LEDGER_PATH as _SHARED_LEDGER_PATH
+
 logger = logging.getLogger("AetherExtractionMemory")
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-EXTRACTION_LEDGER_FILE = os.path.join(DATA_DIR, "extracted_ranges.json")
+BASE_DIR = _REPO_ROOT
+DATA_DIR = _SHARED_DATA_DIR
+EXTRACTION_LEDGER_FILE = _SHARED_LEDGER_PATH
 SAFETY_BUFFER_SECONDS = 3.0  # Buffer around previously extracted clips to avoid boundary cut-bleed
 
 
@@ -119,20 +126,52 @@ def record_extracted_batch(video_path: str,
     batch_id = len(rec["batches"]) + 1
 
     batch_shorts = []
-    for s_dict in shorts:
-        s_start = float(s_dict.get("start_time_seconds", 0.0))
-        s_dur = float(s_dict.get("duration_seconds", 0.0))
-        s_end = float(s_dict.get("end_time_seconds", s_start + s_dur))
-        title = s_dict.get("title", f"Short {rec['total_shorts_generated'] + len(batch_shorts) + 1}")
+    for raw_short in shorts:
+        s_dict = raw_short.model_dump() if hasattr(raw_short, "model_dump") else dict(raw_short)
+        raw_segments = s_dict.get("segments") or []
+        parsed_segments: List[Tuple[float, float]] = []
+        for seg in raw_segments:
+            if isinstance(seg, dict):
+                seg_s = float(seg.get("segment_start", seg.get("start", 0.0)))
+                seg_e = float(seg.get("segment_end", seg.get("end", 0.0)))
+            elif isinstance(seg, (list, tuple)) and len(seg) >= 2:
+                seg_s = float(seg[0])
+                seg_e = float(seg[1])
+            else:
+                continue
+            if seg_e > seg_s:
+                parsed_segments.append((seg_s, seg_e))
 
-        batch_shorts.append({
-            "index": rec["total_shorts_generated"] + len(batch_shorts) + 1,
-            "start_s": round(s_start, 2),
-            "end_s": round(s_end, 2),
-            "duration_s": round(s_dur, 2),
-            "title": title
-        })
-        rec["extracted_intervals"].append([round(s_start, 2), round(s_end, 2)])
+        if parsed_segments:
+            s_start = parsed_segments[0][0]
+            s_end = parsed_segments[-1][1]
+            seg_sum = sum(e - s for s, e in parsed_segments)
+            s_dur = float(s_dict.get("duration_seconds") or seg_sum)
+            title = s_dict.get("title", f"Short {rec['total_shorts_generated'] + len(batch_shorts) + 1}")
+            batch_shorts.append({
+                "index": rec["total_shorts_generated"] + len(batch_shorts) + 1,
+                "start_s": round(s_start, 2),
+                "end_s": round(s_end, 2),
+                "duration_s": round(s_dur, 2),
+                "segments": [[round(s, 2), round(e, 2)] for s, e in parsed_segments],
+                "title": title,
+            })
+            for seg_s, seg_e in parsed_segments:
+                rec["extracted_intervals"].append([round(seg_s, 2), round(seg_e, 2)])
+        else:
+            s_start = float(s_dict.get("start_time_seconds", 0.0))
+            s_dur = float(s_dict.get("duration_seconds", 0.0))
+            s_end = float(s_dict.get("end_time_seconds", s_start + s_dur))
+            title = s_dict.get("title", f"Short {rec['total_shorts_generated'] + len(batch_shorts) + 1}")
+
+            batch_shorts.append({
+                "index": rec["total_shorts_generated"] + len(batch_shorts) + 1,
+                "start_s": round(s_start, 2),
+                "end_s": round(s_end, 2),
+                "duration_s": round(s_dur, 2),
+                "title": title
+            })
+            rec["extracted_intervals"].append([round(s_start, 2), round(s_end, 2)])
 
     batch_entry = {
         "batch_id": batch_id,

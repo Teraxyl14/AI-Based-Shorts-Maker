@@ -190,3 +190,182 @@ class TestMilestone4WebServerFixes:
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestLowLevelQualityFixes:
+    def test_associate_hand_object_proximity_filters_background_clutter(self):
+        from shared.schemas import SpatialEvent
+        from wsl2_gpu.vision_spoke import associate_hand_object_proximity
+
+        kps = [(0.0, 0.0, 0.0)] * 17
+        kps[9] = (0.50, 0.50, 0.90)  # Left wrist with high confidence
+
+        events = [
+            SpatialEvent(timestamp=1.0, frame_idx=30, label="person", bbox=(0.50, 0.50, 0.30, 0.60), confidence=0.95, track_id=1, keypoints=kps),
+            SpatialEvent(timestamp=1.0, frame_idx=30, label="traffic light", bbox=(0.52, 0.50, 0.08, 0.12), confidence=0.90, track_id=2),
+            SpatialEvent(timestamp=1.0, frame_idx=30, label="potted plant", bbox=(0.51, 0.52, 0.10, 0.14), confidence=0.88, track_id=3),
+            SpatialEvent(timestamp=1.0, frame_idx=30, label="microwave", bbox=(0.49, 0.49, 0.15, 0.12), confidence=0.85, track_id=4),
+            SpatialEvent(timestamp=1.0, frame_idx=30, label="laptop", bbox=(0.52, 0.50, 0.16, 0.12), confidence=0.88, track_id=5),
+        ]
+        result = associate_hand_object_proximity(events)
+        by_label = {e.label: e for e in result}
+        assert by_label["traffic light"].action_label is None
+        assert by_label["potted plant"].action_label is None
+        assert by_label["microwave"].action_label is None
+        assert by_label["laptop"].action_label == "held_product"
+
+    def test_detect_screen_ui_frame_distinguishes_webpage_from_uniform(self):
+        import numpy as np
+        from wsl2_gpu.vision_spoke import VisionSpoke
+
+        # Synthetic bright webpage with header bar + multi-row text/UI blocks
+        webpage = np.full((720, 1280, 3), 248, dtype=np.uint8)
+        webpage[0:80, :, :] = 30
+        webpage[120:420, 100:580, :] = 210
+        webpage[120:124, 100:1180, :] = 40
+        webpage[460:464, 100:1180, :] = 40
+        for y in range(140, 620, 24):
+            webpage[y:y + 6, 120:1060, :] = 40
+        assert VisionSpoke._detect_screen_ui_frame(webpage) is True
+
+        uniform = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        assert VisionSpoke._detect_screen_ui_frame(uniform) is False
+
+    def test_subtitle_single_premultiplied_alpha_and_safe_zone_toggle(self):
+        from wsl2_gpu.subtitle_compositor import SubtitleCompositor
+
+        comp = SubtitleCompositor()
+        comp._device = torch.device("cpu")
+        words = [
+            {"word": "HELLO", "start": 1.0, "end": 1.5, "confidence": 0.99},
+            {"word": "WORLD", "start": 1.5, "end": 2.0, "confidence": 0.99},
+        ]
+        comp.build_word_atlas(words, target_w=1080)
+        strip = comp._get_or_build_gpu_strip(1.1, target_w=1080, target_h=1920)
+        assert strip is not None
+
+        # Verify no double-premultiplication (RGB * alpha^2 dark halo):
+        # Semi-transparent fill pixels on bright white background should stay proportional to alpha, not alpha^2.
+        a = strip[:, :, 3]
+        bright_edges = (a > 0.25) & (a < 0.75) & (strip[:, :, 0] > 0.10)
+        if bright_edges.any():
+            # Straight RGB value before premul should be near fill luminance (> 0.35), never attenuated by extra alpha factor
+            reconstructed_r = strip[:, :, 0][bright_edges] / a[bright_edges]
+            assert float(reconstructed_r.mean()) > 0.35
+
+        # Custom 3-zone baseline_y honored only when clamp_safe_zone=False
+        frame_bg = torch.full((1, 3, 1920, 1080), 0.5, dtype=torch.float32)
+        out_3zone = comp.composite_frame(
+            frame_bg.clone(),
+            timestamp=1.1,
+            words=words,
+            target_w=1080,
+            target_h=1920,
+            baseline_y=1500.0,
+            clamp_safe_zone=False,
+        )
+        diff_mask = (out_3zone[0] - 0.5).abs().max(dim=0).values > 1e-3
+        ys = torch.nonzero(diff_mask)[:, 0]
+        assert len(ys) > 0
+        assert float(ys.float().mean()) > 1380.0
+
+    def test_vectorized_divider_and_closeup_zoom_cap(self):
+        from wsl2_gpu.gpu_compositor import render_styled_divider, render_full_frame_topic_closeup
+
+        canvas = torch.zeros((1, 3, 1920, 1080), dtype=torch.float32)
+        canvas[:, :, 950:975, :] = 0.5
+        out = render_styled_divider(canvas, split_y=960, divider_thickness=4)
+        # Solid neon lime core at rows 958..961
+        assert float(out[0, 1, 960, 540]) == pytest.approx(1.0, abs=1e-3)
+        # Asymmetric boundary contract preserved: row 957 (dist=3 > 2) has halo, row 962 (dist=2) does not
+        assert float(out[0, 1, 957, 540]) > 0.60
+        assert float(out[0, 1, 962, 540]) == pytest.approx(0.5, abs=1e-3)
+
+        # Closeup zoom cap: tiny crop norms still clamp to >= 60% source height (648px on 1080p)
+        src = torch.rand((1, 3, 1080, 1920), dtype=torch.float32)
+        zoomed = render_full_frame_topic_closeup(src, cx_norm=0.5, cy_norm=0.5, w_crop_norm=0.05, h_crop_norm=0.05)
+        assert zoomed.shape == (1, 3, 1920, 1080)
+
+    def test_embedded_web_server_and_vllm_sleep_opt_out(self, monkeypatch):
+        from wsl2_gpu.orchestrator import _start_embedded_web_server
+        from wsl2_gpu.vram_orchestrator import _vllm_sleep, _vllm_wake
+
+        monkeypatch.setenv("AETHER_EMBED_WEB_SERVER", "0")
+        assert _start_embedded_web_server() is None
+
+        monkeypatch.setenv("AETHER_VLLM_PHASE_SLEEP", "0")
+        assert _vllm_sleep() is False
+        assert _vllm_wake() is False
+
+    def test_evaluator_accepts_vlm_tuple_segments_and_editorial_trims_boundary_overlap(self):
+        from shared.schemas import ShortCandidate
+        from wsl2_gpu.editorial_engine import EditorialEngine
+        from wsl2_gpu.engagement_evaluator import EngagementEvaluator
+
+        evaluator = EngagementEvaluator()
+        short_dict = {
+            "short_id": "Tuple Segment VLM Short",
+            "start_time_seconds": 60.0,
+            "duration_seconds": 60.0,
+            "title": "Tuple Segment VLM Short",
+            "framing_mode": "SMART_PORTRAIT_PAN",
+            "segments": [(60.0, 90.0), [90.0, 120.0]],
+        }
+        report, corrected_segs, _, _ = evaluator.evaluate_and_correct(
+            short_dict_or_candidate=short_dict,
+            words=[],
+            spatial_events=[],
+            transcript_beats=[],
+            total_duration=60.0,
+        )
+        assert report.short_id == "Tuple Segment VLM Short"
+        assert len(corrected_segs) >= 1
+        assert corrected_segs[0].segment_start == 60.0
+
+        eng = EditorialEngine()
+        c1 = ShortCandidate(
+            start_time_seconds=60.0,
+            duration_seconds=45.0,
+            segments=[(60.0, 105.0)],
+            title="Arc 1",
+            reasoning="First arc",
+        )
+        c2 = ShortCandidate(
+            start_time_seconds=104.9,
+            duration_seconds=45.0,
+            segments=[(104.9, 149.9)],
+            title="Arc 2",
+            reasoning="Tiny 0.1s boundary overlap",
+        )
+        validated = eng._validate_and_filter([c1, c2], video_duration=300.0)
+        assert len(validated) == 2
+        assert validated[1].start_time_seconds == 105.05
+        assert validated[1].end_time_seconds == pytest.approx(149.9, abs=0.05)
+
+        msgs = eng.build_interleaved_prompt(
+            keyframes=[{"shot_idx": 0, "start_s": 60.0, "end_s": 90.0, "midpoint_s": 75.0, "duration_s": 30.0, "base64_jpeg": "AAAA"}],
+            transcript_words=[{"word": "Hello", "start": 60.5, "end": 60.8}],
+            video_duration=300.0,
+            avoid_intervals=[(197.9, 265.2)],
+        )
+        combined_text = "\n".join(b["text"] for b in msgs[0]["content"] if b.get("type") == "text")
+        assert "197.9s-265.2s" in combined_text
+
+    def test_validate_and_filter_salvages_oversized_multi_segment_vlm_candidate(self):
+        from shared.schemas import ShortCandidate
+        from wsl2_gpu.editorial_engine import EditorialEngine
+
+        eng = EditorialEngine()
+        # Simulate VLM emitting two full 45s segments (sum=90s > max_dur=50s)
+        cand = ShortCandidate(
+            start_time_seconds=60.0,
+            duration_seconds=45.0,
+            segments=[(60.0, 105.0), (105.0, 150.0)],
+            title="Oversized Dual Segment",
+            reasoning="VLM emitted two full segments",
+        )
+        validated = eng._validate_and_filter([cand], video_duration=300.0)
+        assert len(validated) == 1
+        assert validated[0].start_time_seconds == 60.0
+        assert validated[0].duration_seconds == 45.0
+        assert validated[0].segments == [(60.0, 105.0)]

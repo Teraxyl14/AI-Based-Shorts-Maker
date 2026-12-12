@@ -105,18 +105,11 @@ def completed_output_dirs(output_shorts_dir: str) -> List[str]:
 # ─── MEDIA VERIFICATION HELPERS ──────────────────────────────────────────────
 
 def run_ffprobe(file_path: str) -> Dict[str, Any]:
-    """Runs ffprobe on a video/audio file and returns parsed JSON output."""
-    cmd = [
-        "ffprobe",
-        "-v", "quiet",
-        "-print_format", "json",
-        "-show_format",
-        "-show_streams",
-        file_path,
-    ]
+    """Runs ffprobe (or PyAV fallback via wsl2_gpu.media_tools) on a media file."""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return json.loads(res.stdout)
+        from wsl2_gpu.media_tools import probe_media_streams
+
+        return probe_media_streams(file_path)
     except Exception as e:
         raise RuntimeError(f"ffprobe failed for {file_path}: {e}")
 

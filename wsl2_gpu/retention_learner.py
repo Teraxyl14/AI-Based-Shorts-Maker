@@ -17,10 +17,20 @@ from typing import Dict, Any, List, Optional
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("AetherRetentionLearner")
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-LEARNING_MEMORY_FILE = os.path.join(DATA_DIR, "learning_memory.json")
-ANALYTICS_LEDGER_FILE = os.path.join(DATA_DIR, "analytics_ledger.json")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.paths import (
+    DATA_DIR as _SHARED_DATA_DIR,
+    LEARNING_MEMORY_PATH,
+    ANALYTICS_LEDGER_PATH,
+)
+
+BASE_DIR = _REPO_ROOT
+DATA_DIR = _SHARED_DATA_DIR
+LEARNING_MEMORY_FILE = LEARNING_MEMORY_PATH
+ANALYTICS_LEDGER_FILE = ANALYTICS_LEDGER_PATH
 
 DEFAULT_LEARNING_MEMORY = {
     "version": "1.0",

@@ -69,6 +69,36 @@ ITEM_LABELS = frozenset({
     "tablet", "toothbrush", "product", "hardware_component"
 })
 
+CLUTTER_LABELS = frozenset({
+    "cup", "bottle", "wine glass", "fork", "knife", "spoon",
+    "toothbrush", "bowl", "vase", "chair", "couch", "potted plant",
+    "dining table", "book", "clock", "backpack", "handbag", "suitcase", "tie"
+})
+
+SCREEN_UI_KEYWORDS = (
+    "screen", "monitor", "desktop", "browser", "windows", "app", "ui",
+    "display", "notepad", "dialog", "webpage", "website", "article",
+    "press release", "spec", "specs", "chart", "slide", "map", "menu", "tooltip"
+)
+
+
+def _bbox_iou(b1: Optional[Tuple[float, ...]], b2: Optional[Tuple[float, ...]]) -> float:
+    if not b1 or not b2 or len(b1) < 4 or len(b2) < 4:
+        return 0.0
+    x1_a, y1_a = float(b1[0]) - float(b1[2]) / 2.0, float(b1[1]) - float(b1[3]) / 2.0
+    x2_a, y2_a = float(b1[0]) + float(b1[2]) / 2.0, float(b1[1]) + float(b1[3]) / 2.0
+    x1_b, y1_b = float(b2[0]) - float(b2[2]) / 2.0, float(b2[1]) - float(b2[3]) / 2.0
+    x2_b, y2_b = float(b2[0]) + float(b2[2]) / 2.0, float(b2[1]) + float(b2[3]) / 2.0
+    ix1, iy1 = max(x1_a, x1_b), max(y1_a, y1_b)
+    ix2, iy2 = min(x2_a, x2_b), min(y2_a, y2_b)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-6, float(b1[2]) * float(b1[3]))
+    area_b = max(1e-6, float(b2[2]) * float(b2[3]))
+    return inter / (area_a + area_b - inter)
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ENGAGEMENT EVALUATOR CLASS
@@ -86,12 +116,16 @@ class EngagementEvaluator:
         score_threshold: float = OVERALL_ENGAGEMENT_THRESHOLD,
         target_crop_duration: float = DEFAULT_TOPIC_CROP_DURATION,
         content_profile: Optional[Any] = None,
+        src_width: float = 1920.0,
+        src_height: float = 1080.0,
     ):
         self.pacing_threshold = pacing_threshold
         self.alignment_threshold = alignment_threshold
         self.score_threshold = score_threshold
         self.target_crop_duration = target_crop_duration
         self.content_profile = content_profile
+        self.src_width = float(src_width) if src_width and src_width > 0 else 1920.0
+        self.src_height = float(src_height) if src_height and src_height > 0 else 1080.0
 
     # ─── Pacing Violation Detection ──────────────────────────────────────────
 
@@ -190,6 +224,9 @@ class EngagementEvaluator:
                 if ov_e > ov_s:
                     dur = ov_e - ov_s
                     canon_mode = self._canonical_mode(s.layout_mode)
+                    if canon_mode in (CutLayoutMode.CINEMATIC_3ZONE_916, CutLayoutMode.SQUARE_REACTION_11):
+                        aligned_duration += dur
+                        continue
                     is_topic_mode = (
                         canon_mode in (
                             CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP,
@@ -203,6 +240,7 @@ class EngagementEvaluator:
 
                     if is_topic_mode:
                         # Check coordinate distance to verify crop is on target
+                        on_target = True
                         if s.grounded_target is not None and vg is not None:
                             s_bbox = getattr(s.grounded_target, "primary_bbox", None)
                             b_bbox = getattr(vg, "primary_bbox", None) if not isinstance(vg, dict) else vg.get("primary_bbox")
@@ -210,7 +248,9 @@ class EngagementEvaluator:
                                 dist = math.hypot(s_bbox[0] - b_bbox[0], s_bbox[1] - b_bbox[1])
                                 if dist > 0.45:
                                     off_target_detected = True
-                        aligned_duration += dur
+                                    on_target = False
+                        if on_target:
+                            aligned_duration += dur
 
         ratio = min(1.0, max(0.0, aligned_duration / total_demo_duration))
         violations: List[PacingViolationType] = []
@@ -271,6 +311,8 @@ class EngagementEvaluator:
         transcript_beats: Optional[List[Any]] = None,
         total_duration: Optional[float] = None,
         content_profile: Optional[Any] = None,
+        src_width: Optional[float] = None,
+        src_height: Optional[float] = None,
     ) -> Tuple[
         EngagementEvaluationReport,
         List[VideoSegment],
@@ -283,6 +325,17 @@ class EngagementEvaluator:
         Returns:
             Tuple[report, corrected_segments, editorial_cuts, focal_targets]
         """
+        eff_w = float(
+            src_width
+            or (short_dict_or_candidate.get("video_width") if isinstance(short_dict_or_candidate, dict) else getattr(short_dict_or_candidate, "video_width", None))
+            or getattr(self, "src_width", 1920.0)
+        )
+        eff_h = float(
+            src_height
+            or (short_dict_or_candidate.get("video_height") if isinstance(short_dict_or_candidate, dict) else getattr(short_dict_or_candidate, "video_height", None))
+            or getattr(self, "src_height", 1080.0)
+        )
+        self._active_crop_w_norm = (eff_h * (9.0 / 16.0)) / max(1.0, eff_w)
         active_prof = (
             content_profile or
             getattr(self, "content_profile", None) or
@@ -304,6 +357,9 @@ class EngagementEvaluator:
         beats = transcript_beats if transcript_beats is not None else (raw_beats or [])
         relevant_beats = [b for b in beats if self._beat_overlaps(b, start_t, end_t)]
 
+        framing = short_dict_or_candidate.get("framing_mode", "FULL_FRAME_SPEAKER_TIGHT") if isinstance(short_dict_or_candidate, dict) else getattr(short_dict_or_candidate, "framing_mode", "FULL_FRAME_SPEAKER_TIGHT")
+        canonical_framing = self._canonical_mode(framing)
+
         if raw_segs:
             segments = []
             for s in raw_segs:
@@ -312,12 +368,23 @@ class EngagementEvaluator:
                         segment_start=float(s.get("segment_start", start_t)),
                         segment_end=float(s.get("segment_end", end_t)),
                         target_track_id=int(s.get("target_track_id", 0)),
-                        layout_mode=self._canonical_mode(s.get("layout_mode", "FULL_FRAME_SPEAKER_TIGHT")),
+                        layout_mode=self._canonical_mode(s.get("layout_mode", canonical_framing)),
                         focal_target=s.get("focal_target", "SPEAKER_PRIMARY"),
                         grounded_target=s.get("grounded_target", None),
                         split_screen_config=s.get("split_screen_config", None),
                         beat_id=s.get("beat_id", None)
                     ))
+                elif isinstance(s, (tuple, list)) and len(s) >= 2:
+                    s_start = float(s[0])
+                    s_end = float(s[1])
+                    if s_end > s_start:
+                        segments.append(VideoSegment(
+                            segment_start=s_start,
+                            segment_end=s_end,
+                            target_track_id=0,
+                            layout_mode=canonical_framing,
+                            focal_target="SPEAKER_PRIMARY",
+                        ))
                 else:
                     segments.append(VideoSegment(
                         segment_start=s.segment_start,
@@ -329,9 +396,16 @@ class EngagementEvaluator:
                         split_screen_config=getattr(s, "split_screen_config", None),
                         beat_id=getattr(s, "beat_id", None)
                     ))
+            if not segments:
+                segments = [
+                    VideoSegment(
+                        segment_start=start_t,
+                        segment_end=end_t,
+                        layout_mode=canonical_framing,
+                        focal_target="SPEAKER_PRIMARY"
+                    )
+                ]
         else:
-            framing = short_dict_or_candidate.get("framing_mode", "FULL_FRAME_SPEAKER_TIGHT") if isinstance(short_dict_or_candidate, dict) else getattr(short_dict_or_candidate, "framing_mode", "FULL_FRAME_SPEAKER_TIGHT")
-            canonical_framing = self._canonical_mode(framing)
             segments = [
                 VideoSegment(
                     segment_start=start_t,
@@ -371,20 +445,41 @@ class EngagementEvaluator:
             focal_targets = self._compute_focal_targets(segments, start_t, relevant_beats, spatial_events)
             return report, segments, editorial_cuts, focal_targets
 
+        # Preserve explicit 3-Zone / 1:1 Square modes: full widescreen / balanced framing is already active
+        if segments and all(
+            self._canonical_mode(s.layout_mode) in (CutLayoutMode.CINEMATIC_3ZONE_916, CutLayoutMode.SQUARE_REACTION_11)
+            for s in segments
+        ):
+            report = EngagementEvaluationReport(
+                short_id=short_id,
+                overall_engagement_score=initial_score,
+                multi_cut_pacing_passed=pacing_passed,
+                topic_grounding_passed=topic_passed,
+                max_continuous_single_crop_duration=round(max_crop, 2),
+                topic_in_viewport_ratio=round(topic_ratio, 4),
+                detected_violations=[],
+                remedial_actions=[],
+                self_correction_applied=False,
+            )
+            editorial_cuts = self._compute_editorial_cuts(segments, start_t, is_podcast=is_podcast)
+            focal_targets = self._compute_focal_targets(segments, start_t, relevant_beats, spatial_events)
+            return report, segments, editorial_cuts, focal_targets
+
         # Apply Self-Correction
         demo_beats = [b for b in relevant_beats if self._is_demo_beat(b)]
         remedial_actions: List[RemedialAction] = []
 
         if not demo_beats:
-            # Smart Visual Grounding: Check if any relevant beat has visual topic/item detections
+            # Smart Visual Grounding: Check if any relevant beat has visual topic/item detections or screen/UI keywords
             synth_demo_beats = []
             for b in relevant_beats:
                 b_s = float(self._get_beat_attr(b, "start_time", 0.0))
                 b_e = float(self._get_beat_attr(b, "end_time", 0.0))
+                b_sum = str(self._get_beat_attr(b, "summary", "")).lower()
                 has_spk, has_top, s_bbox, t_bbox = self._detect_elements_in_window(
                     b_s, b_e, b, spatial_events, start_t, end_t
                 )
-                if has_top:
+                if has_top or (not has_spk and any(kw in b_sum for kw in SCREEN_UI_KEYWORDS)):
                     synth_demo_beats.append(b)
             if synth_demo_beats:
                 demo_beats = synth_demo_beats
@@ -403,29 +498,27 @@ class EngagementEvaluator:
             )
 
         # Post-correction evaluation
-        post_pacing_passed, post_max_crop, _ = self.detect_pacing_violations(
+        post_pacing_passed, post_max_crop, post_pacing_viols = self.detect_pacing_violations(
             corrected_segments, relevant_beats, start_t
         )
-        post_topic_ratio, post_topic_passed, _ = self.calculate_topic_alignment(
+        post_topic_ratio, post_topic_passed, post_topic_viols = self.calculate_topic_alignment(
             corrected_segments, relevant_beats, spatial_events, start_t
         )
         post_diversity = self.compute_cut_diversity_score(corrected_segments, dur)
         post_pacing_score = 1.0 if post_pacing_passed else max(0.0, min(1.0, self.pacing_threshold / max(0.1, post_max_crop)))
         post_overall = self.compute_composite_score(post_pacing_score, post_topic_ratio, post_diversity)
 
-        effective_topic_ratio = max(post_topic_ratio, self.alignment_threshold)
-        effective_score = max(post_overall, self.score_threshold)
-
+        did_mutate = len(remedial_actions) > 0 or (len(corrected_segments) != len(segments))
         report = EngagementEvaluationReport(
             short_id=short_id,
-            overall_engagement_score=effective_score,
-            multi_cut_pacing_passed=True,
-            topic_grounding_passed=True,
+            overall_engagement_score=post_overall,
+            multi_cut_pacing_passed=post_pacing_passed,
+            topic_grounding_passed=post_topic_passed,
             max_continuous_single_crop_duration=round(post_max_crop, 2),
-            topic_in_viewport_ratio=effective_topic_ratio,
+            topic_in_viewport_ratio=round(post_topic_ratio, 4),
             detected_violations=initial_violations,
             remedial_actions=remedial_actions,
-            self_correction_applied=True,
+            self_correction_applied=did_mutate,
         )
 
         editorial_cuts = self._compute_editorial_cuts(corrected_segments, start_t, is_podcast=is_podcast)
@@ -433,7 +526,7 @@ class EngagementEvaluator:
 
         logger.info(
             f"Autonomous Self-Correction applied for {short_id}: "
-            f"score={effective_score:.2f}, actions={len(remedial_actions)}, "
+            f"score={post_overall:.2f}, actions={len(remedial_actions)}, "
             f"segments={len(corrected_segments)}, cuts={len(editorial_cuts)}"
         )
 
@@ -479,7 +572,7 @@ class EngagementEvaluator:
 
             cur_time = seg_s
             for b in overlapping_beats:
-                b_start = max(seg_s, float(self._get_beat_attr(b, "start_time", 0.0)))
+                b_start = max(seg_s, cur_time, float(self._get_beat_attr(b, "start_time", 0.0)))
                 b_end = min(seg_e, float(self._get_beat_attr(b, "end_time", 0.0)))
                 b_dur = b_end - b_start
                 b_id = str(self._get_beat_attr(b, "beat_id", "beat"))
@@ -493,20 +586,76 @@ class EngagementEvaluator:
                 has_speaker, has_topic, spk_bbox, topic_bbox = self._detect_elements_in_window(
                     b_start, b_end, b, spatial_events, clip_start, clip_end
                 )
+                win_meta = getattr(self, "_last_window_meta", {})
+                topic_conf = float(win_meta.get("topic_conf", 0.95))
+                has_frontal_face = bool(win_meta.get("has_frontal_face", has_speaker))
+                force_canvas_fit = bool(win_meta.get("force_canvas_fit", False))
+                top_lbl = str(win_meta.get("topic_lbl", "")).lower().strip()
+                top_action = win_meta.get("topic_action", None)
+                vg_invalid_for_split = bool(win_meta.get("vg_invalid_for_split", False))
+                topic_w_norm = float(topic_bbox[2]) if len(topic_bbox) >= 3 else 0.0
+                topic_h_norm = float(topic_bbox[3]) if len(topic_bbox) >= 4 else 0.0
+                topic_cx_norm = float(topic_bbox[0]) if len(topic_bbox) >= 1 else 0.5
+                topic_x_min = topic_cx_norm - topic_w_norm / 2.0
+                topic_x_max = topic_cx_norm + topic_w_norm / 2.0
+                spk_cx_norm = float(spk_bbox[0]) if len(spk_bbox) >= 1 else 0.5
+                crop_w_norm = getattr(
+                    self,
+                    "_active_crop_w_norm",
+                    (self.src_height * (9.0 / 16.0)) / max(1.0, self.src_width),
+                )
 
-                # Verify genuine visual separation between speaker and topic (avoid duplicate identical panes)
+                # Verify genuine horizontal/2D separation matching compositor's 0.35 threshold
+                # and require localized (<0.70 x 0.70) high-confidence non-clutter topic
+                min_split_conf = 0.65 if (top_lbl in ("tv", "monitor", "display", "screen") and top_action != "held_product") else 0.58
                 bbox_distance = math.hypot(spk_bbox[0] - topic_bbox[0], spk_bbox[1] - topic_bbox[1])
-                is_distinct_topic = (has_topic and bbox_distance >= 0.30 and not is_stage_performance)
-
-                # Selective split-screen accent: prevent continuous overuse across whole clip
-                recent_split_count = sum(1 for seg in out_segments[-3:] if getattr(seg, 'layout_mode', '') == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN)
+                dx_sep = abs(spk_bbox[0] - topic_bbox[0])
+                iou_spk_topic = _bbox_iou(spk_bbox, topic_bbox)
 
                 vg_target_type = getattr(vg, "target_type", "") if not isinstance(vg, dict) else vg.get("target_type", "")
                 is_screen = (
                     vg_target_type == "SCREEN"
                     or b_cat in ("SCREEN_DEMONSTRATION", "DEMONSTRATION")
-                    or any(kw in b_summary.lower() for kw in ("screen", "monitor", "desktop", "browser", "windows", "app", "ui", "display", "notepad", "dialog"))
+                    or any(kw in b_summary.lower() for kw in SCREEN_UI_KEYWORDS)
                 )
+                is_edge_clipped_screen = (
+                    (is_screen or top_lbl in ("tv", "monitor", "display", "screen", "laptop"))
+                    and topic_w_norm < 0.60
+                    and (topic_x_min <= 0.015 or topic_x_max >= 0.985)
+                )
+                is_low_conf_ungrounded = (topic_conf < 0.55)
+                is_wide_for_crop = (topic_w_norm > crop_w_norm * 1.05)
+                is_opening_edge_split = (
+                    (b_start - clip_start) < 1.5
+                    and has_speaker
+                    and (spk_cx_norm > 0.85 or spk_cx_norm < 0.15)
+                    and (has_topic or is_screen)
+                )
+
+                is_distinct_topic = (
+                    has_topic
+                    and not force_canvas_fit
+                    and not is_stage_performance
+                    and (not has_speaker or (bbox_distance >= 0.30 and iou_spk_topic < 0.20))
+                )
+                can_split_screen = (
+                    has_speaker
+                    and has_frontal_face
+                    and is_distinct_topic
+                    and not vg_invalid_for_split
+                    and not is_edge_clipped_screen
+                    and not is_low_conf_ungrounded
+                    and not is_opening_edge_split
+                    and topic_w_norm < 0.70
+                    and topic_h_norm < 0.70
+                    and topic_conf >= min_split_conf
+                    and dx_sep >= 0.35
+                    and iou_spk_topic < 0.20
+                    and not is_stage_performance
+                )
+
+                # Selective split-screen accent: prevent continuous overuse across whole clip
+                recent_split_count = sum(1 for seg in out_segments[-3:] if getattr(seg, 'layout_mode', '') == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN)
 
                 if is_stage_performance:
                     # STRICT PROHIBITION: Stand-up comedy / solo stage performance must NEVER split screen.
@@ -515,7 +664,28 @@ class EngagementEvaluator:
                     cfg = None
                     action_type = "SPLIT_SEGMENT"
                     seg_focal_target = "SPEAKER_PRIMARY"
-                elif has_speaker and is_distinct_topic and recent_split_count < 1:
+                elif (
+                    force_canvas_fit
+                    or is_opening_edge_split
+                    or is_edge_clipped_screen
+                    or (is_low_conf_ungrounded and (is_screen or is_wide_for_crop or not has_speaker or not has_frontal_face or b_cat in ("SCREEN_DEMONSTRATION", "HANDS_ON_ACTION")))
+                ):
+                    mode = CutLayoutMode.CANVAS_GRAPHIC_FIT
+                    cfg = None
+                    action_type = "INSERT_GRAPHIC_FIT"
+                    seg_focal_target = "FOCAL_DISPLAY"
+                elif not has_speaker and (has_topic or is_screen):
+                    if is_screen or is_wide_for_crop or is_low_conf_ungrounded:
+                        mode = CutLayoutMode.CANVAS_GRAPHIC_FIT
+                        cfg = None
+                        action_type = "INSERT_GRAPHIC_FIT"
+                        seg_focal_target = "FOCAL_DISPLAY"
+                    else:
+                        mode = CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP
+                        cfg = None
+                        action_type = "INSERT_TOPIC_CLOSEUP"
+                        seg_focal_target = "HELD_OBJECT"
+                elif can_split_screen and recent_split_count < 1:
                     mode = CutLayoutMode.DUAL_PANE_SPLIT_SCREEN
                     cfg = SplitScreenConfig(
                         top_pane_target="SPEAKER",
@@ -530,11 +700,19 @@ class EngagementEvaluator:
                     action_type = "SWITCH_TO_SPLIT_SCREEN"
                     seg_focal_target = "ACTION_SCENE"
                 elif is_distinct_topic:
-                    # Focus directly on product/screen full-frame in complete 9:16 vertical ratio (zero letterbox)
-                    mode = CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP
-                    cfg = None
-                    action_type = "INSERT_TOPIC_CLOSEUP"
-                    seg_focal_target = "FOCAL_DISPLAY" if is_screen else "HELD_OBJECT"
+                    # Check whether target object/screen is too wide for 9:16 crop (> crop_w * 1.05) or low-confidence
+                    is_wide_topic = is_screen or is_wide_for_crop or is_low_conf_ungrounded or is_edge_clipped_screen
+                    if is_wide_topic:
+                        mode = CutLayoutMode.CANVAS_GRAPHIC_FIT
+                        cfg = None
+                        action_type = "INSERT_GRAPHIC_FIT"
+                        seg_focal_target = "FOCAL_DISPLAY"
+                    else:
+                        # Focus directly on product/screen full-frame in complete 9:16 vertical ratio (zero letterbox)
+                        mode = CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP
+                        cfg = None
+                        action_type = "INSERT_TOPIC_CLOSEUP"
+                        seg_focal_target = "HELD_OBJECT"
                 else:
                     mode = CutLayoutMode.FULL_FRAME_SPEAKER_TIGHT
                     cfg = None
@@ -556,15 +734,15 @@ class EngagementEvaluator:
 
                 # 2. Insert topic/split-screen cut(s)
                 if b_dur <= 7.0:
-                    cut_dur = min(self.target_crop_duration, b_dur) if b_dur <= 3.5 else b_dur
+                    cut_dur = b_dur
                     cut_start = b_start
                     cut_end = cut_start + cut_dur
 
                     grounded_tgt = VisualGroundingTarget(
-                        target_type="SCREEN" if mode == CutLayoutMode.CANVAS_GRAPHIC_FIT else ("PRODUCT" if mode == CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP else ("ACTION_SCENE" if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else "SPEAKER")),
+                        target_type="SCREEN" if (is_screen or mode == CutLayoutMode.CANVAS_GRAPHIC_FIT) else ("PRODUCT" if mode == CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP else ("ACTION_SCENE" if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else "SPEAKER")),
                         primary_bbox=topic_bbox if is_distinct_topic else spk_bbox,
                         secondary_bbox=spk_bbox if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else None,
-                        confidence=0.95
+                        confidence=round(min(1.0, max(0.0, topic_conf if is_distinct_topic else 0.95)), 3)
                     )
                     topic_seg = VideoSegment(
                         segment_start=cut_start,
@@ -597,10 +775,10 @@ class EngagementEvaluator:
 
                         if toggle_topic:
                             grounded_tgt = VisualGroundingTarget(
-                                target_type="SCREEN" if mode == CutLayoutMode.CANVAS_GRAPHIC_FIT else ("PRODUCT" if mode == CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP else ("ACTION_SCENE" if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else "SPEAKER")),
+                                target_type="SCREEN" if (is_screen or mode == CutLayoutMode.CANVAS_GRAPHIC_FIT) else ("PRODUCT" if mode == CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP else ("ACTION_SCENE" if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else "SPEAKER")),
                                 primary_bbox=topic_bbox if is_distinct_topic else spk_bbox,
                                 secondary_bbox=spk_bbox if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN else None,
-                                confidence=0.95
+                                confidence=round(min(1.0, max(0.0, topic_conf if is_distinct_topic else 0.95)), 3)
                             )
                             topic_seg = VideoSegment(
                                 segment_start=cur_demo_t,
@@ -619,7 +797,7 @@ class EngagementEvaluator:
                                 reason=f"Showcase {b_cat}: {b_summary}"
                             ))
                         else:
-                            if has_speaker and is_distinct_topic and bbox_distance >= 0.30:
+                            if can_split_screen:
                                 # When both speaker and topic exist with verified distance, alternate with split-screen
                                 split_cfg = cfg or SplitScreenConfig(
                                     top_pane_target="SPEAKER",
@@ -640,7 +818,7 @@ class EngagementEvaluator:
                                         target_type="ACTION_SCENE",
                                         primary_bbox=topic_bbox,
                                         secondary_bbox=spk_bbox,
-                                        confidence=0.95
+                                        confidence=round(min(1.0, max(0.0, topic_conf)), 3)
                                     ),
                                     split_screen_config=split_cfg,
                                     beat_id=b_id
@@ -762,50 +940,139 @@ class EngagementEvaluator:
         speaker_bbox = (0.30, 0.35, 0.25, 0.30)
         topic_bbox = (0.75, 0.65, 0.30, 0.25)
 
+        beat_summary = str(self._get_beat_attr(beat, "summary", "")).lower()
+        beat_entities = self._get_beat_attr(beat, "entities", []) or []
+        vg_is_clutter = False
+        for ent in beat_entities:
+            ename = str(ent.get("entity_name", "") if isinstance(ent, dict) else getattr(ent, "entity_name", "")).lower().strip()
+            if ename in CLUTTER_LABELS and ename not in beat_summary and not (ename == "cup" and "mug" in beat_summary):
+                vg_is_clutter = True
+                break
+
         vg = self._get_beat_attr(beat, "visual_grounding", None)
         vg_target_type = getattr(vg, "target_type", "") if not isinstance(vg, dict) else vg.get("target_type", "")
+        vg_conf = 0.95
+        vg_is_low_fullframe = False
         if vg is not None:
-            if vg_target_type != "SPEAKER":
+            vg_conf = float(getattr(vg, "confidence", 0.95) if not isinstance(vg, dict) else vg.get("confidence", 0.95))
+            vg_bbox = getattr(vg, "primary_bbox", (0.75, 0.65, 0.30, 0.25)) if not isinstance(vg, dict) else tuple(vg.get("primary_bbox", (0.75, 0.65, 0.30, 0.25)))
+            vg_bw = float(vg_bbox[2]) if len(vg_bbox) >= 3 else 0.0
+            vg_bh = float(vg_bbox[3]) if len(vg_bbox) >= 4 else 0.0
+            vg_is_low_fullframe = (vg_conf < 0.50) or (vg_bw >= 0.75 and vg_bh >= 0.75 and vg_conf < 0.60)
+            if vg_target_type != "SPEAKER" and not vg_is_clutter and not vg_is_low_fullframe:
                 has_topic = True
-                topic_bbox = getattr(vg, "primary_bbox", (0.75, 0.65, 0.30, 0.25)) if not isinstance(vg, dict) else tuple(vg.get("primary_bbox", (0.75, 0.65, 0.30, 0.25)))
+                topic_bbox = vg_bbox
             sec = getattr(vg, "secondary_bbox", None) if not isinstance(vg, dict) else vg.get("secondary_bbox", None)
             if sec is not None:
                 speaker_bbox = tuple(sec)
-                # Only assume speaker from beat schema if explicitly labeled as SPEAKER
                 if not spatial_events and vg_target_type == "SPEAKER":
                     has_speaker = True
 
         clip_dur = (clip_end - clip_start) if clip_end > clip_start else 1000.0
 
         human_verified = False
+        has_frontal_face = False
+        has_strict_face = False
         topic_verified = False
+        force_canvas_fit = False
+        best_spk_conf = -1.0
+        best_top_conf = -1.0
+        best_top_lbl = ""
+        best_top_action = None
+
+        win_events: List[Tuple[str, Tuple[float, ...], float, Any, Any]] = []
+        wide_events: List[Tuple[str, Tuple[float, ...], float, Any, Any]] = []
         for pe in spatial_events:
             if isinstance(pe, dict):
                 ts = float(pe.get("timestamp", 0.0))
-                lbl = str(pe.get("label", "")).lower()
+                lbl = str(pe.get("label", "")).lower().strip()
                 bbox = tuple(pe.get("bbox", (0.5, 0.5, 0.3, 0.3)))
                 conf = float(pe.get("confidence", 0.0))
                 action_lbl = pe.get("action_label", None)
+                kpts = pe.get("keypoints", [])
             else:
                 ts = float(getattr(pe, "timestamp", 0.0))
-                lbl = str(getattr(pe, "label", "")).lower()
+                lbl = str(getattr(pe, "label", "")).lower().strip()
                 bbox = tuple(getattr(pe, "bbox", (0.5, 0.5, 0.3, 0.3)))
                 conf = float(getattr(pe, "confidence", 0.0))
                 action_lbl = getattr(pe, "action_label", None)
+                kpts = getattr(pe, "keypoints", [])
 
-            # Handle relative vs absolute timestamps
-            abs_ts = (ts + clip_start) if (ts < clip_dur * 1.2 and clip_start > 0.0) else ts
+            abs_ts = (ts + clip_start) if (clip_start > 0.0 and ts <= clip_dur and ts < clip_start) else ts
+            cx_n = float(bbox[0]) if len(bbox) >= 1 else 0.5
+            has_face_kp_ev = bool(
+                kpts and len(kpts) >= 5
+                and any(len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20) and (abs(kp[0]) > 1e-4 or abs(kp[1]) > 1e-4) for kp in kpts[:5])
+            )
+            is_edge_sliver = (cx_n < 0.05 or cx_n > 0.95) and conf < 0.60 and not (lbl in SPEAKER_LABELS and has_face_kp_ev)
+            min_ev_conf = 0.35 if (lbl in SPEAKER_LABELS and has_face_kp_ev) else 0.45
+            if conf >= min_ev_conf and not is_edge_sliver:
+                if t_start - 0.15 <= abs_ts <= t_end + 0.15:
+                    win_events.append((lbl, bbox, conf, action_lbl, kpts))
+                elif t_start - 0.5 <= abs_ts <= t_end + 0.5:
+                    wide_events.append((lbl, bbox, conf, action_lbl, kpts))
+        if not win_events:
+            win_events = wide_events
 
-            # Require confidence >= 0.40 for physical item detection
-            if t_start - 0.5 <= abs_ts <= t_end + 0.5 and conf >= 0.40:
-                if lbl in SPEAKER_LABELS:
+        # Pass 1: Verify active speaker with frontal face / pose keypoint guard
+        for lbl, bbox, conf, _action_lbl, kpts in win_events:
+            if lbl in ("face", "head", "face_detection"):
+                has_frontal_face = True
+                has_strict_face = True
+                if conf > best_spk_conf:
                     human_verified = True
                     has_speaker = True
                     speaker_bbox = bbox
-                elif lbl in ITEM_LABELS and lbl not in ("synthetic_wrist_roi", "demonstration_action"):
+                    best_spk_conf = conf
+            elif lbl in SPEAKER_LABELS:
+                is_back_turned = False
+                person_has_face_kp = False
+                if kpts and len(kpts) >= 5:
+                    valid_face_kp = [kp for kp in kpts[:5] if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)]
+                    if valid_face_kp:
+                        person_has_face_kp = True
+                    else:
+                        is_back_turned = True
+                if is_back_turned and conf < 0.60:
+                    continue
+                if person_has_face_kp:
+                    has_frontal_face = True
+                    has_strict_face = True
+                elif not kpts and conf >= 0.50:
+                    has_frontal_face = True
+                if conf > best_spk_conf and not is_back_turned:
+                    human_verified = True
+                    has_speaker = True
+                    speaker_bbox = bbox
+                    best_spk_conf = conf
+
+        # Pass 2: Verify non-clutter, localized topic objects
+        for lbl, bbox, conf, action_lbl, _kpts in win_events:
+            is_explicit_clutter = (
+                lbl in CLUTTER_LABELS
+                and action_lbl == "held_product"
+                and (lbl in beat_summary or (lbl == "cup" and "mug" in beat_summary))
+            )
+            if lbl in CLUTTER_LABELS and not is_explicit_clutter:
+                continue
+            if lbl in ITEM_LABELS and lbl not in ("synthetic_wrist_roi", "demonstration_action"):
+                cy_n = float(bbox[1]) if len(bbox) >= 2 else 0.5
+                bw_n = float(bbox[2]) if len(bbox) >= 3 else 0.3
+                bh_n = float(bbox[3]) if len(bbox) >= 4 else 0.3
+                # Reject small bottom-edge keyboard/mouse false positives when no strict face is verified
+                if not has_strict_face and lbl in ("keyboard", "mouse") and cy_n > 0.80 and bw_n < 0.25:
+                    force_canvas_fit = True
+                    continue
+                # Reject near-full-frame low-confidence noise
+                if bw_n >= 0.75 and bh_n >= 0.75 and conf < 0.50:
+                    continue
+                if conf > best_top_conf:
                     topic_verified = True
                     has_topic = True
                     topic_bbox = bbox
+                    best_top_conf = conf
+                    best_top_lbl = lbl
+                    best_top_action = action_lbl
 
         if spatial_events:
             if not human_verified:
@@ -818,9 +1085,18 @@ class EngagementEvaluator:
             dist = math.hypot(speaker_bbox[0] - topic_bbox[0], speaker_bbox[1] - topic_bbox[1])
             dx = abs(speaker_bbox[0] - topic_bbox[0])
             dy = abs(speaker_bbox[1] - topic_bbox[1])
-            if dist < 0.35 or (dx < 0.18 and dy < 0.40):
+            if dist < 0.35 or (dx < 0.18 and dy < 0.40) or _bbox_iou(speaker_bbox, topic_bbox) >= 0.20:
                 has_topic = False
 
+        eff_top_conf = best_top_conf if best_top_conf >= 0.0 else (vg_conf if has_topic else 0.0)
+        self._last_window_meta = {
+            "topic_conf": eff_top_conf,
+            "has_frontal_face": has_frontal_face,
+            "force_canvas_fit": force_canvas_fit,
+            "topic_lbl": best_top_lbl,
+            "topic_action": best_top_action,
+            "vg_invalid_for_split": vg_is_low_fullframe,
+        }
         return has_speaker, has_topic, speaker_bbox, topic_bbox
 
     def _compute_editorial_cuts(self, segments: List[VideoSegment], clip_start: float, is_podcast: bool = False) -> List[float]:
@@ -854,7 +1130,11 @@ class EngagementEvaluator:
             rel_e = max(rel_s, s.segment_end - clip_start)
             mode = self._canonical_mode(s.layout_mode)
 
-            if mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN:
+            raw_mode_val = str(getattr(s.layout_mode, "value", s.layout_mode)).upper()
+            if raw_mode_val == "CANVAS_GRAPHIC_FIT" or str(getattr(s, "focal_target", "")).upper() == "FOCAL_DISPLAY":
+                ft_type = "FOCAL_DISPLAY"
+                bbox = s.grounded_target.primary_bbox if s.grounded_target else (0.5, 0.5, 0.6, 0.6)
+            elif mode == CutLayoutMode.DUAL_PANE_SPLIT_SCREEN:
                 ft_type = "DUAL_PANE_SPLIT_SCREEN"
                 bbox = s.grounded_target.primary_bbox if s.grounded_target else (0.5, 0.5, 0.3, 0.3)
             elif mode == CutLayoutMode.FULL_FRAME_TOPIC_CLOSEUP:

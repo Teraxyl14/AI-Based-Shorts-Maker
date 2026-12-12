@@ -18,10 +18,21 @@ from typing import Dict, Any, Optional
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("AetherDownloadSpoke")
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-INPUT_VIDEOS_DIR = os.path.join(DATA_DIR, "input_videos")
-OUTPUT_SHORTS_DIR = os.path.join(DATA_DIR, "output_shorts")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.paths import (
+    DATA_DIR as _SHARED_DATA_DIR,
+    INPUT_VIDEOS_DIR as _SHARED_INPUT_DIR,
+    OUTPUT_SHORTS_DIR as _SHARED_OUTPUT_DIR,
+    configure_m_drive_isolation,
+)
+
+BASE_DIR = _REPO_ROOT
+DATA_DIR = _SHARED_DATA_DIR
+INPUT_VIDEOS_DIR = _SHARED_INPUT_DIR
+OUTPUT_SHORTS_DIR = _SHARED_OUTPUT_DIR
 
 
 def download_quality_video(url: str,
@@ -35,6 +46,7 @@ def download_quality_video(url: str,
     - Tags licensing rights for algorithmic auto-pilot vs human review.
     """
     os.makedirs(output_dir, exist_ok=True)
+    configure_m_drive_isolation()
 
     try:
         import yt_dlp
@@ -147,13 +159,9 @@ def purge_processed_source_video(source_path: str) -> bool:
         return False
 
     # Safety check: Must be inside input_videos directory
-    norm_source = os.path.normpath(source_path)
-    norm_input_dir = os.path.normpath(INPUT_VIDEOS_DIR)
-    is_valid_dir = (
-        norm_source.startswith(norm_input_dir) or
-        norm_source.startswith("/data/input_videos") or
-        norm_source.startswith("\\data\\input_videos")
-    )
+    norm_source = os.path.normpath(os.path.abspath(source_path))
+    norm_input_dir = os.path.normpath(os.path.abspath(INPUT_VIDEOS_DIR))
+    is_valid_dir = norm_source.startswith(norm_input_dir) or norm_source.startswith("/data/input_videos")
     if not is_valid_dir:
         logger.warning(f"Refusing to purge file outside input_videos: {source_path}")
         return False
@@ -162,8 +170,6 @@ def purge_processed_source_video(source_path: str) -> bool:
     from wsl2_gpu.extraction_memory import compute_video_hash
     video_hash = compute_video_hash(source_path)
     shorts_dir = os.path.join(OUTPUT_SHORTS_DIR, video_hash)
-    if not os.path.exists(shorts_dir) and os.path.exists(f"/data/output_shorts/{video_hash}"):
-        shorts_dir = f"/data/output_shorts/{video_hash}"
 
     has_valid_shorts = False
     if os.path.exists(shorts_dir) and os.path.isdir(shorts_dir):

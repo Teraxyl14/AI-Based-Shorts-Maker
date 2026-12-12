@@ -8,8 +8,9 @@ import logging
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from shared.nats_subjects import (
     VIDEO_INGEST, METADATA_AUDIO, METADATA_VISION, METADATA_FUSED,
-    VIDEO_RENDER, PIPELINE_STATUS
+    VIDEO_RENDER, PIPELINE_STATUS, GENERATIVE_STORY
 )
+from shared.paths import INPUT_VIDEOS_DIR, configure_m_drive_isolation
 
 import nats
 from nats.js import JetStreamContext
@@ -17,7 +18,7 @@ from nats.js import JetStreamContext
 logger = logging.getLogger("AetherIngestWatchdog")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-WATCH_DIR = "/data/input_videos"
+WATCH_DIR = INPUT_VIDEOS_DIR
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv"}
 
 
@@ -171,7 +172,9 @@ class IngestHandler(FileSystemEventHandler):
             payload = {
                 "source_path": filepath,
                 "file_size": stat.st_size,
-                "timestamp": time.time()
+                "timestamp": time.time(),
+                "framing_mode": os.getenv("AETHER_FRAMING_MODE", "AUTO"),
+                "content_profile": os.getenv("AETHER_CONTENT_PROFILE", "AUTO"),
             }
 
             logger.info(f"Publishing ingest event to NATS for {filepath}...")
@@ -203,7 +206,7 @@ async def main():
         await js.add_stream(
             name="AETHER_PIPELINE",
             subjects=[VIDEO_INGEST, METADATA_AUDIO, METADATA_VISION,
-                      METADATA_FUSED, VIDEO_RENDER, PIPELINE_STATUS]
+                      METADATA_FUSED, VIDEO_RENDER, PIPELINE_STATUS, GENERATIVE_STORY]
         )
         logger.info("JetStream Stream 'AETHER_PIPELINE' initialized successfully.")
     except Exception as e:

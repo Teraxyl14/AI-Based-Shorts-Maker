@@ -750,15 +750,17 @@ def calculate_dynamic_topic_crop_2d(cx_norm: float,
                                     bh_norm: float,
                                     src_w: float = 1920.0,
                                     src_h: float = 1080.0,
-                                    target_aspect: float = 9.0 / 16.0) -> Dict[str, float]:
+                                    target_aspect: float = 9.0 / 16.0) -> Dict[str, Any]:
     """Calculates dynamic 2D 9:16 crop bounding centered on demonstrated object or screen.
     Guarantees aspect ratio strictly 9:16, minimum context padding, and boundary clamping.
     """
     bw_px = bw_norm * src_w
     bh_px = bh_norm * src_h
-    h_needed = max(bh_px * 1.4, (bw_px / target_aspect) * 1.4, 540.0)
+    min_h_px = max(src_h * 0.60, 648.0) if src_h >= 648.0 else max(src_h * 0.60, 16.0)
+    h_needed = max(bh_px * 1.4, (bw_px / target_aspect) * 1.4, min_h_px)
     h_crop_px = min(h_needed, src_h)
     w_crop_px = h_crop_px * target_aspect
+    needs_canvas_fit = bool(bw_px > w_crop_px * 1.15)
 
     half_w = w_crop_px / 2.0
     half_h = h_crop_px / 2.0
@@ -778,6 +780,8 @@ def calculate_dynamic_topic_crop_2d(cx_norm: float,
         "h_crop_norm": h_crop_px / src_h,
         "cx_norm": cx_px_clamped / src_w,
         "cy_norm": cy_px_clamped / src_h,
+        "bw_px": bw_px,
+        "needs_canvas_fit": needs_canvas_fit,
     }
 
 
@@ -787,28 +791,49 @@ def render_full_frame_topic_closeup(frame: torch.Tensor,
                                      w_crop_norm: Optional[float] = None,
                                      h_crop_norm: Optional[float] = None,
                                      target_w: int = 1080,
-                                     target_h: int = 1920) -> torch.Tensor:
+                                     target_h: int = 1920,
+                                     bw_norm: Optional[float] = None,
+                                     bh_norm: Optional[float] = None,
+                                     target_bbox: Optional[Tuple[float, float, float, float]] = None) -> torch.Tensor:
     """Mode 2 (FULL_FRAME_TOPIC_CLOSEUP):
     Full-frame 9:16 close-up crop directly centered on demonstrated object/screen/action,
     scaled to fill 1080x1920 with zero letterbox padding.
+    If the showcased object/screen width exceeds the 9:16 crop width by >15% (`bw_px > crop_w_px * 1.15`),
+    routes to CANVAS_GRAPHIC_FIT so widescreen UI/laptops are never clipped.
     """
     B, C, src_h, src_w = frame.shape
     aspect = float(target_w) / float(target_h)
 
+    eff_bw = float(target_bbox[2]) if (target_bbox is not None and len(target_bbox) >= 3) else bw_norm
+    eff_bh = float(target_bbox[3]) if (target_bbox is not None and len(target_bbox) >= 4) else bh_norm
+
     if w_crop_norm is None or h_crop_norm is None:
         crop_info = calculate_dynamic_topic_crop_2d(
             cx_norm=cx_norm, cy_norm=cy_norm,
-            bw_norm=0.30, bh_norm=0.30,
+            bw_norm=eff_bw if eff_bw is not None else 0.35,
+            bh_norm=eff_bh if eff_bh is not None else 0.35,
             src_w=float(src_w), src_h=float(src_h),
             target_aspect=aspect
         )
+        if eff_bw is not None and crop_info.get("needs_canvas_fit"):
+            from wsl2_gpu.render_spoke import render_canvas_graphic_fit
+            return render_canvas_graphic_fit(
+                frame=frame, target_w=target_w, target_h=target_h, dynamic_remap=False
+            )
         crop_w_px = crop_info["w_crop_px"]
         crop_h_px = crop_info["h_crop_px"]
         cx_px = crop_info["cx_px"]
         cy_px = crop_info["cy_px"]
     else:
-        crop_h_px = min(float(src_h), max(540.0, h_crop_norm * float(src_h)))
+        min_h_px = max(float(src_h) * 0.60, 648.0) if src_h >= 648 else max(float(src_h) * 0.60, 16.0)
+        crop_w_req = max(w_crop_norm * float(src_w) / aspect, h_crop_norm * float(src_h), min_h_px)
+        crop_h_px = min(float(src_h), crop_w_req)
         crop_w_px = crop_h_px * aspect
+        if eff_bw is not None and (eff_bw * float(src_w)) > crop_w_px * 1.15:
+            from wsl2_gpu.render_spoke import render_canvas_graphic_fit
+            return render_canvas_graphic_fit(
+                frame=frame, target_w=target_w, target_h=target_h, dynamic_remap=False
+            )
         half_w = crop_w_px / 2.0
         half_h = crop_h_px / 2.0
         cx_px = max(half_w, min(float(src_w) - half_w, cx_norm * float(src_w)))
@@ -820,9 +845,14 @@ def render_full_frame_topic_closeup(frame: torch.Tensor,
     y1 = int(round(y0 + crop_h_px))
 
     cropped = frame[:, :, y0:y1, x0:x1]
-    resized = torch.nn.functional.interpolate(
-        cropped, size=(target_h, target_w), mode='bilinear', align_corners=False
-    )
+    try:
+        resized = torch.nn.functional.interpolate(
+            cropped, size=(target_h, target_w), mode='bicubic', align_corners=False, antialias=True
+        )
+    except TypeError:
+        resized = torch.nn.functional.interpolate(
+            cropped, size=(target_h, target_w), mode='bicubic', align_corners=False
+        )
     return resized.clamp(0.0, 1.0)
 
 
@@ -840,69 +870,68 @@ def render_styled_divider(canvas: torch.Tensor,
     - 16px inner corner rounding mask for adjacent pane edges.
     """
     B, C, H, W = canvas.shape
+    device = canvas.device
 
     half_th = divider_thickness // 2
     neon_r = neon_color[0] / 255.0
     neon_g = neon_color[1] / 255.0
     neon_b = neon_color[2] / 255.0
 
-    # 1. Soft drop shadow behind and around divider line
-    for dy in range(-16, 17):
-        y_pos = split_y + dy
-        if 0 <= y_pos < H:
-            dist = abs(dy)
-            if dist > half_th:
-                atten = 1.0 - 0.40 * math.exp(- ((dist - half_th) ** 2) / (2.0 * ((shadow_blur / 2.0) ** 2)))
-                canvas[:, :, y_pos, :] *= atten
+    # Vectorized vertical shadow & Gaussian halo band in [split_y-16, split_y+16]
+    y_lo = max(0, split_y - 16)
+    y_hi = min(H, split_y + 17)
+    if y_hi > y_lo:
+        ys = torch.arange(y_lo, y_hi, device=device, dtype=torch.long)
+        dists = torch.abs(ys - split_y)
+        outer = dists > half_th
+        if outer.any():
+            d_outer = (dists[outer] - half_th).to(torch.float32)
+            shadow_sigma = max(1e-4, shadow_blur / 2.0)
+            atten = (1.0 - 0.40 * torch.exp(-(d_outer ** 2) / (2.0 * (shadow_sigma ** 2)))).view(1, 1, -1, 1)
+            glow_sigma = max(2.5, float(glow_radius))
+            glow = (0.70 * torch.exp(-(d_outer ** 2) / (2.0 * (glow_sigma ** 2)))).view(1, -1, 1)
 
-    # 2. Gaussian Halo Glow (6px Gaussian falloff)
-    glow_sigma = max(2.5, float(glow_radius))
-    for dy in range(-16, 17):
-        y_pos = split_y + dy
-        if 0 <= y_pos < H:
-            dist = abs(dy)
-            if dist > half_th:
-                glow = 0.70 * math.exp(- ((dist - half_th) ** 2) / (2.0 * (glow_sigma ** 2)))
-                canvas[:, 0, y_pos, :] = torch.clamp(canvas[:, 0, y_pos, :] + neon_r * glow, 0.0, 1.0)
-                canvas[:, 1, y_pos, :] = torch.clamp(canvas[:, 1, y_pos, :] + neon_g * glow, 0.0, 1.0)
-                canvas[:, 2, y_pos, :] = torch.clamp(canvas[:, 2, y_pos, :] + neon_b * glow, 0.0, 1.0)
+            band_y = ys[outer]
+            band = canvas[:, :, band_y, :] * atten
+            band[:, 0, :, :] = torch.clamp(band[:, 0, :, :] + neon_r * glow, 0.0, 1.0)
+            band[:, 1, :, :] = torch.clamp(band[:, 1, :, :] + neon_g * glow, 0.0, 1.0)
+            band[:, 2, :, :] = torch.clamp(band[:, 2, :, :] + neon_b * glow, 0.0, 1.0)
+            canvas[:, :, band_y, :] = band
 
-    # 3. Solid Neon Accent Core Line
+    # Solid Neon Accent Core Line
     y_start = max(0, split_y - half_th)
     y_end = min(H, split_y + half_th + (divider_thickness % 2))
     canvas[:, 0, y_start:y_end, :] = neon_r
     canvas[:, 1, y_start:y_end, :] = neon_g
     canvas[:, 2, y_start:y_end, :] = neon_b
 
-    # 4. Rounded inner corners (radius = 16px) for the pane inner edges adjacent to divider
+    # Vectorized subtle corner vignette (keeps crisp full-width divider cleanly intact)
     if corner_radius > 0:
         cr = corner_radius
-        for dy_c in range(cr):
-            y_t = y_start - 1 - dy_c
-            if 0 <= y_t < H:
-                for dx_c in range(cr):
-                    dist_corner_l = math.sqrt((cr - dx_c)**2 + (cr - dy_c)**2)
-                    if dist_corner_l > cr:
-                        fade = max(0.0, 1.0 - (dist_corner_l - cr) / 3.0)
-                        canvas[:, :, y_t, dx_c] *= fade
-                    x_r = W - 1 - dx_c
-                    dist_corner_r = math.sqrt((cr - dx_c)**2 + (cr - dy_c)**2)
-                    if dist_corner_r > cr:
-                        fade = max(0.0, 1.0 - (dist_corner_r - cr) / 3.0)
-                        canvas[:, :, y_t, x_r] *= fade
+        gy = torch.arange(cr, device=device, dtype=torch.float32).view(-1, 1)
+        gx = torch.arange(cr, device=device, dtype=torch.float32).view(1, -1)
+        dist_grid = torch.sqrt((cr - gx) ** 2 + (cr - gy) ** 2)
+        fade_mask = torch.where(
+            dist_grid > cr,
+            torch.clamp(1.0 - (dist_grid - cr) / 3.0, 0.0, 1.0),
+            torch.ones_like(dist_grid),
+        ).unsqueeze(0).unsqueeze(0)
 
-            y_b = y_end + dy_c
-            if 0 <= y_b < H:
-                for dx_c in range(cr):
-                    dist_corner_l = math.sqrt((cr - dx_c)**2 + (cr - dy_c)**2)
-                    if dist_corner_l > cr:
-                        fade = max(0.0, 1.0 - (dist_corner_l - cr) / 3.0)
-                        canvas[:, :, y_b, dx_c] *= fade
-                    x_r = W - 1 - dx_c
-                    dist_corner_r = math.sqrt((cr - dx_c)**2 + (cr - dy_c)**2)
-                    if dist_corner_r > cr:
-                        fade = max(0.0, 1.0 - (dist_corner_r - cr) / 3.0)
-                        canvas[:, :, y_b, x_r] *= fade
+        top_y0 = max(0, y_start - cr)
+        top_y1 = y_start
+        if top_y1 > top_y0:
+            th = top_y1 - top_y0
+            m_top = torch.flip(fade_mask[:, :, :th, :], dims=[2])
+            canvas[:, :, top_y0:top_y1, :cr] *= m_top
+            canvas[:, :, top_y0:top_y1, W - cr:W] *= torch.flip(m_top, dims=[3])
+
+        bot_y0 = y_end
+        bot_y1 = min(H, y_end + cr)
+        if bot_y1 > bot_y0:
+            bh = bot_y1 - bot_y0
+            m_bot = fade_mask[:, :, :bh, :]
+            canvas[:, :, bot_y0:bot_y1, :cr] *= m_bot
+            canvas[:, :, bot_y0:bot_y1, W - cr:W] *= torch.flip(m_bot, dims=[3])
 
     return canvas.clamp(0.0, 1.0)
 
@@ -913,7 +942,8 @@ def render_dual_pane_split_screen(frame: torch.Tensor,
                                   topic_cy: float = 0.5,
                                   target_w: int = 1080,
                                   target_h: int = 1920,
-                                  config: Optional[Any] = None) -> torch.Tensor:
+                                  config: Optional[Any] = None,
+                                  speaker_cy: float = 0.42) -> torch.Tensor:
     """Mode 3 (DUAL_PANE_SPLIT_SCREEN):
     Styled dual-pane vertical split-screen:
     - Top pane: speaker crop scaled to 1080x958.
@@ -927,7 +957,7 @@ def render_dual_pane_split_screen(frame: torch.Tensor,
 
     # Ensure genuine spatial separation between speaker and topic (avoid duplicate or body-fragment panes)
     dx = abs(speaker_cx - topic_cx)
-    if dx < 0.35:
+    if dx < 0.30:
         from wsl2_gpu.render_spoke import render_smart_portrait_pan
         return render_smart_portrait_pan(frame, cx_norm=speaker_cx, target_w=target_w, target_h=target_h)
 
@@ -955,16 +985,21 @@ def render_dual_pane_split_screen(frame: torch.Tensor,
 
     top_x0 = max(0, min(int(src_w - crop_w_top), int(round(speaker_cx * src_w - crop_w_top / 2.0))))
     top_x1 = int(round(top_x0 + crop_w_top))
-    top_y0 = 0
-    top_y1 = int(round(crop_h_top))
+    top_y0 = max(0, min(int(src_h - crop_h_top), int(round(speaker_cy * src_h - crop_h_top / 2.0))))
+    top_y1 = int(round(top_y0 + crop_h_top))
     top_cropped = frame[:, :, top_y0:top_y1, top_x0:top_x1]
-    top_pane = torch.nn.functional.interpolate(
-        top_cropped, size=(top_h, target_w), mode='bilinear', align_corners=False
-    )
+    try:
+        top_pane = torch.nn.functional.interpolate(
+            top_cropped, size=(top_h, target_w), mode='bicubic', align_corners=False, antialias=True
+        ).clamp(0.0, 1.0)
+    except TypeError:
+        top_pane = torch.nn.functional.interpolate(
+            top_cropped, size=(top_h, target_w), mode='bicubic', align_corners=False
+        ).clamp(0.0, 1.0)
 
     # Bottom pane: topic close-up crop
     bot_aspect = float(target_w) / float(bot_h)
-    crop_h_bot = min(float(src_h), max(540.0, float(src_h) * 0.65))
+    crop_h_bot = min(float(src_h), max(648.0 if src_h >= 648 else float(src_h) * 0.65, float(src_h) * 0.68))
     crop_w_bot = crop_h_bot * bot_aspect
     if crop_w_bot > src_w:
         crop_w_bot = float(src_w)
@@ -975,25 +1010,17 @@ def render_dual_pane_split_screen(frame: torch.Tensor,
     bot_y0 = max(0, min(int(src_h - crop_h_bot), int(round(topic_cy * src_h - crop_h_bot / 2.0))))
     bot_y1 = int(round(bot_y0 + crop_h_bot))
     bot_cropped = frame[:, :, bot_y0:bot_y1, bot_x0:bot_x1]
-    bot_pane = torch.nn.functional.interpolate(
-        bot_cropped, size=(bot_h, target_w), mode='bilinear', align_corners=False
-    )
+    try:
+        bot_pane = torch.nn.functional.interpolate(
+            bot_cropped, size=(bot_h, target_w), mode='bicubic', align_corners=False, antialias=True
+        ).clamp(0.0, 1.0)
+    except TypeError:
+        bot_pane = torch.nn.functional.interpolate(
+            bot_cropped, size=(bot_h, target_w), mode='bicubic', align_corners=False
+        ).clamp(0.0, 1.0)
 
-    # Assemble canvas with full-bleed Gaussian blurred cover background (zero black borders)
-    scale_cover = max(float(target_w) / float(src_w), float(target_h) / float(src_h))
-    bg_w = int(round(src_w * scale_cover))
-    bg_h = int(round(src_h * scale_cover))
-    bg_scaled = torch.nn.functional.interpolate(frame, size=(bg_h, bg_w), mode='bilinear', align_corners=False)
-    start_x_bg = (bg_w - target_w) // 2
-    start_y_bg = (bg_h - target_h) // 2
-    bg_cropped = bg_scaled[:, :, start_y_bg:start_y_bg + target_h, start_x_bg:start_x_bg + target_w]
-    bg_down = torch.nn.functional.interpolate(bg_cropped, size=(target_h // 4, target_w // 4), mode='bilinear', align_corners=False)
-    if kornia is not None:
-        bg_blurred_down = kornia.filters.gaussian_blur2d(bg_down, kernel_size=(31, 31), sigma=(12.0, 12.0), border_type='replicate')
-    else:
-        bg_blurred_down = torch.nn.functional.avg_pool2d(bg_down, kernel_size=7, stride=1, padding=3, count_include_pad=False)
-    bg_blurred = torch.nn.functional.interpolate(bg_blurred_down, size=(target_h, target_w), mode='bilinear', align_corners=False)
-    canvas = bg_blurred * 0.85
+    # Assemble canvas directly (top_pane + divider gap + bot_pane cover 100% of pixels)
+    canvas = torch.zeros((B, C, target_h, target_w), device=device, dtype=frame.dtype)
     canvas[:, :, :top_h, :] = top_pane
     canvas[:, :, target_h - bot_h:, :] = bot_pane
 

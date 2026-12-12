@@ -106,8 +106,29 @@ def ground_beat_to_visuals(
     if not window_events:
         window_events = spatial_events
 
+    _tabletop_clutter_rg = {
+        "cup", "bottle", "wine glass", "bowl", "book", "toothbrush",
+        "fork", "knife", "spoon", "backpack", "handbag", "suitcase", "tie",
+    }
+    _bg_ignore_rg = {
+        "person", "saliency", "synthetic_wrist_roi", "traffic light", "potted plant",
+        "chair", "couch", "bed", "dining table", "microwave", "oven", "refrigerator",
+        "sink", "toilet", "bench", "clock", "vase", "fire hydrant", "stop sign",
+    } | _tabletop_clutter_rg
     person_events = [e for e in window_events if _get_lbl(e) == "person"]
-    non_person_events = [e for e in window_events if _get_lbl(e) not in ("person", "saliency")]
+    non_person_events = [e for e in window_events if _get_lbl(e) not in _bg_ignore_rg]
+
+    # Allow tabletop clutter ONLY when explicitly held/demonstrated AND mentioned in speech with no better tech/screen entity
+    if not non_person_events and beat.topic_category == SemanticTopicCategory.HANDS_ON_ACTION:
+        beat_text = (getattr(beat, "summary", "") or "").lower()
+        explicit_held_clutter = [
+            e for e in window_events
+            if _get_lbl(e) in _tabletop_clutter_rg
+            and _get_act(e) == "held_product"
+            and (_get_lbl(e) in beat_text or (_get_lbl(e) == "cup" and "mug" in beat_text))
+        ]
+        if explicit_held_clutter:
+            non_person_events = explicit_held_clutter
 
     speaker_bbox = _get_bbox(person_events[0]) if person_events else None
 
@@ -258,9 +279,29 @@ def extract_transcript_beats(
             e for e in spatial_events
             if (start_t - 0.5 <= _get_ts(e) <= end_t + 0.5)
         ]
-        held_visual_objs = [e for e in window_events if _get_act(e) == "held_product" or _get_lbl(e) == "demonstration_action"]
-        screen_visual_objs = [e for e in window_events if _get_lbl(e) in ("monitor", "laptop", "tv", "cell phone", "tablet")]
-        other_visual_objs = [e for e in window_events if _get_lbl(e) not in ("person", "saliency")]
+        _tabletop_clutter = {
+            "cup", "bottle", "wine glass", "bowl", "book", "toothbrush",
+            "fork", "knife", "spoon", "backpack", "handbag", "suitcase", "tie",
+        }
+        _bg_ignore = {
+            "person", "saliency", "synthetic_wrist_roi", "traffic light", "potted plant",
+            "chair", "couch", "bed", "dining table", "microwave", "oven", "refrigerator",
+            "sink", "toilet", "bench", "clock", "vase", "fire hydrant", "stop sign",
+        } | _tabletop_clutter
+        held_visual_objs = [
+            e for e in window_events
+            if (_get_act(e) == "held_product" or _get_lbl(e) == "demonstration_action")
+            and (
+                _get_lbl(e) not in _bg_ignore
+                or (
+                    _get_lbl(e) in _tabletop_clutter
+                    and _get_act(e) == "held_product"
+                    and (_get_lbl(e) in lower_text or (_get_lbl(e) == "cup" and "mug" in lower_text))
+                )
+            )
+        ]
+        screen_visual_objs = [e for e in window_events if _get_lbl(e) in ("monitor", "laptop", "tv", "cell phone", "tablet", "screen")]
+        other_visual_objs = [e for e in window_events if _get_lbl(e) not in _bg_ignore]
 
         # Categorize
         is_hook = any(h in lower_text for h in HOOK_TRIGGERS) or (start_t < 5.0 and b_idx == 0)

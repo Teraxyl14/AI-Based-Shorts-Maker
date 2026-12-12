@@ -28,7 +28,7 @@ services:
       memlock: -1
       stack: 67108864
     volumes:
-      - models_cache:/models
+      - ./data/models:/models
     command:
       - --model
       - Qwen/Qwen3-VL-8B-Instruct-FP8
@@ -37,9 +37,9 @@ services:
       - --max-model-len
       - "3072"
       - --gpu-memory-utilization
-      - "0.60"
+      - "0.45"
       - --cpu-offload-gb
-      - "4"
+      - "6"
       - --enable-sleep-mode
       - --max-num-seqs
       - "2"
@@ -63,10 +63,21 @@ services:
     ports:
       - "8888:8888"
     environment:
+      - PYTHONPATH=/app:/data/py_deps
       - NATS_URL=nats://nats:4222
       - VLLM_BRAIN_URL=http://vllm-brain:8000
       - COMFYUI_SERVER_ADDRESS=${COMFYUI_SERVER_ADDRESS:-host.docker.internal:8188}
       - AETHER_DATA_DIR=/data
+      - AETHER_MODELS_DIR=/app/models
+      - AETHER_MODEL_CACHE_DIR=/data/models
+      - AETHER_FRAMING_MODE=${AETHER_FRAMING_MODE:-AUTO}
+      - HF_HOME=/data/models/huggingface
+      - TORCH_HOME=/data/models/torch
+      - XDG_CACHE_HOME=/data/models/cache
+      - PIP_CACHE_DIR=/data/_tmp/pip
+      - TMPDIR=/tmp
+      - TEMP=/tmp
+      - TMP=/tmp
       - SPATIAL_TRACKER_MODEL=${SPATIAL_TRACKER_MODEL:-yolo11s-pose}
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics
@@ -75,7 +86,7 @@ services:
       - ./shared:/app/shared
       - ./wsl2_gpu:/app/wsl2_gpu
       - ./models:/app/models
-      - models_cache:/data/models
+      - ./tests:/app/tests:ro
       - /usr/lib/wsl/lib:/usr/lib/wsl/lib:ro
     depends_on:
       - nats
@@ -95,6 +106,3 @@ services:
       - ./wsl2_gpu/comfyui_workflows:/root/ComfyUI/user/default/workflows
       - ./data:/data
     restart: unless-stopped
-
-volumes:
-  models_cache:

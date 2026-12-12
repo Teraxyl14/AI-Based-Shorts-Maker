@@ -25,13 +25,28 @@ from typing import Dict, Any, Optional, List
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("AetherAutonomousDaemon")
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-CONFIG_FILE = os.path.join(DATA_DIR, "daemon_config.json")
-STATE_FILE = os.path.join(DATA_DIR, "daemon_state.json")
-REVIEW_QUEUE_FILE = os.path.join(DATA_DIR, "review_queue.json")
-INPUT_VIDEOS_DIR = os.path.join(DATA_DIR, "input_videos")
-OUTPUT_SHORTS_DIR = os.path.join(DATA_DIR, "output_shorts")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from shared.paths import (
+    DATA_DIR as _SHARED_DATA_DIR,
+    DAEMON_CONFIG_PATH,
+    DAEMON_STATE_PATH,
+    REVIEW_QUEUE_PATH,
+    INPUT_VIDEOS_DIR as _SHARED_INPUT_DIR,
+    OUTPUT_SHORTS_DIR as _SHARED_OUTPUT_DIR,
+    STAGING_DIR as _SHARED_STAGING_DIR,
+    configure_m_drive_isolation,
+)
+
+BASE_DIR = _REPO_ROOT
+DATA_DIR = _SHARED_DATA_DIR
+CONFIG_FILE = DAEMON_CONFIG_PATH
+STATE_FILE = DAEMON_STATE_PATH
+REVIEW_QUEUE_FILE = REVIEW_QUEUE_PATH
+INPUT_VIDEOS_DIR = _SHARED_INPUT_DIR
+OUTPUT_SHORTS_DIR = _SHARED_OUTPUT_DIR
 
 DEFAULT_CONFIG = {
     "mode": "review_first",        # auto_pilot | review_first
@@ -41,6 +56,7 @@ DEFAULT_CONFIG = {
     "target_geo": "US",            # Google Trends region
     "min_resolution_height": 1080, # 1080p minimum
     "min_fps": 30,                 # 30 fps minimum
+    "framing_mode": "AUTO",        # Profile-aware default framing
     "loop_interval_seconds": 60.0  # Daemon evaluation tick
 }
 
@@ -177,8 +193,9 @@ class AutonomousDaemon:
 
         # Spoke 2: Quality-Gated Download (staged outside WATCH_DIR to prevent double-ingest race)
         try:
+            configure_m_drive_isolation()
             from wsl2_gpu.download_spoke import download_quality_video, purge_processed_source_video
-            staging_dir = os.path.join(DATA_DIR, "_staging")
+            staging_dir = _SHARED_STAGING_DIR
             os.makedirs(staging_dir, exist_ok=True)
             dl_res = download_quality_video(
                 target_cand["url"],
@@ -205,8 +222,9 @@ class AutonomousDaemon:
             from wsl2_gpu.extraction_memory import compute_video_hash
             nats_url = os.environ.get("NATS_URL", "nats://localhost:4222")
             import asyncio
-            logger.info(f"Triggering Aether Core pipeline for: {source_path}")
-            asyncio.run(trigger_ingest(nats_url, source_path))
+            framing_mode = self.config.get("framing_mode") or os.getenv("AETHER_FRAMING_MODE", "AUTO")
+            logger.info(f"Triggering Aether Core pipeline for: {source_path} (framing={framing_mode})")
+            asyncio.run(trigger_ingest(nats_url, source_path, framing_mode=framing_mode))
 
             # Optional synchronous post-ingest poll when waiting for QA certification
             shorts_dir = os.path.join(OUTPUT_SHORTS_DIR, compute_video_hash(source_path))

@@ -53,6 +53,12 @@ ITEM_LABELS = frozenset({"cell phone", "bottle", "cup", "book", "remote", "sciss
                           "knife", "spoon", "fork", "mouse", "keyboard", "laptop",
                           "monitor", "tv", "screen", "display", "tablet", "toothbrush"})
 
+CLUTTER_LABELS = frozenset({
+    "cup", "bottle", "wine glass", "fork", "knife", "spoon",
+    "toothbrush", "bowl", "vase", "chair", "couch", "potted plant",
+    "dining table", "book", "clock", "backpack", "handbag", "suitcase", "tie"
+})
+
 # Default fallback POI (center of frame)
 FALLBACK_POI_X = SRC_WIDTH_PX / 2.0   # 960.0 px
 
@@ -220,24 +226,45 @@ def fuse_point_of_interest(spatial_events: List[Any],
             bh_norm = float(bbox[3]) if len(bbox) > 3 else 0.3
 
             # Masked / Back-Facing Head Centroid Estimation for full-body persons
+            has_face_kpts: Optional[bool] = True if label in FACE_LABELS else None
             if label in PERSON_LABELS and label not in FACE_LABELS:
                 head_cx_norm = cx_norm
                 head_cy_norm = max(0.0, cy_norm - 0.30 * bh_norm)
-                if keypoints and len(keypoints) >= 7:
-                    valid_face = [kp for kp in keypoints[:3] if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)]
+                if keypoints and len(keypoints) >= 5:
+                    valid_face = [
+                        kp for kp in keypoints[:3]
+                        if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)
+                        and (abs(float(kp[0])) > 1e-4 or abs(float(kp[1])) > 1e-4)
+                    ]
+                    valid_ears = [
+                        kp for kp in keypoints[3:5]
+                        if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)
+                        and (abs(float(kp[0])) > 1e-4 or abs(float(kp[1])) > 1e-4)
+                    ]
+                    has_face_kpts = bool(valid_face or valid_ears)
                     if valid_face:
-                        head_cx_norm = sum(kp[0] for kp in valid_face) / len(valid_face)
-                        head_cy_norm = sum(kp[1] for kp in valid_face) / len(valid_face)
-                    else:
-                        valid_ears = [kp for kp in keypoints[3:5] if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)]
+                        front_cx = sum(float(kp[0]) for kp in valid_face) / len(valid_face)
+                        front_cy = sum(float(kp[1]) for kp in valid_face) / len(valid_face)
                         if valid_ears:
-                            head_cx_norm = sum(kp[0] for kp in valid_ears) / len(valid_ears)
-                            head_cy_norm = sum(kp[1] for kp in valid_ears) / len(valid_ears)
+                            ear_cx = sum(float(kp[0]) for kp in valid_ears) / len(valid_ears)
+                            ear_cy = sum(float(kp[1]) for kp in valid_ears) / len(valid_ears)
+                            head_cx_norm = 0.75 * front_cx + 0.25 * ear_cx
+                            head_cy_norm = 0.75 * front_cy + 0.25 * ear_cy
                         else:
-                            valid_shoulders = [kp for kp in keypoints[5:7] if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)]
-                            if valid_shoulders:
-                                head_cx_norm = sum(kp[0] for kp in valid_shoulders) / len(valid_shoulders)
-                                head_cy_norm = max(0.0, min(kp[1] for kp in valid_shoulders) - 0.12 * bh_norm)
+                            head_cx_norm = front_cx
+                            head_cy_norm = front_cy
+                    elif valid_ears:
+                        head_cx_norm = sum(float(kp[0]) for kp in valid_ears) / len(valid_ears)
+                        head_cy_norm = sum(float(kp[1]) for kp in valid_ears) / len(valid_ears)
+                    elif len(keypoints) >= 7:
+                        valid_shoulders = [
+                            kp for kp in keypoints[5:7]
+                            if len(kp) >= 2 and (len(kp) < 3 or kp[2] >= 0.20)
+                            and (abs(float(kp[0])) > 1e-4 or abs(float(kp[1])) > 1e-4)
+                        ]
+                        if valid_shoulders:
+                            head_cx_norm = sum(float(kp[0]) for kp in valid_shoulders) / len(valid_shoulders)
+                            head_cy_norm = max(0.0, min(float(kp[1]) for kp in valid_shoulders) - 0.12 * bh_norm)
                 target_focus_cx = head_cx_norm
                 target_focus_cy = head_cy_norm
             else:
@@ -246,10 +273,13 @@ def fuse_point_of_interest(spatial_events: List[Any],
 
             cx_px = target_focus_cx * src_width
             cy_px = target_focus_cy * src_height
+            raw_cy_px = cy_norm * src_height
             if abs(cx_px - round(cx_px)) < 1e-4:
                 cx_px = float(round(cx_px))
             if abs(cy_px - round(cy_px)) < 1e-4:
                 cy_px = float(round(cy_px))
+            if abs(raw_cy_px - round(raw_cy_px)) < 1e-4:
+                raw_cy_px = float(round(raw_cy_px))
             frame_detections.setdefault(frame_idx, []).append({
                 "track_id": track_id,
                 "label": label,
@@ -261,8 +291,10 @@ def fuse_point_of_interest(spatial_events: List[Any],
                 "bh_norm": bh_norm,
                 "cx_px": cx_px,
                 "cy_px": cy_px,
+                "raw_cy_px": raw_cy_px,
                 "confidence": confidence,
                 "keypoints": keypoints,
+                "has_face_kpts": has_face_kpts,
             })
 
     # Step 3: Track subject history for motion gating and gesture variance
@@ -270,11 +302,17 @@ def fuse_point_of_interest(spatial_events: List[Any],
     next_synthetic_track = 1000
 
     first_verified_cx: Optional[float] = None
+    hook_init_frames = int(fps * 2.0)
     for f in range(total_frames):
         dets = frame_detections.get(f, [])
         for d in dets:
             if d["label"] in PERSON_LABELS or d["label"] in FACE_LABELS:
-                if d["confidence"] >= 0.40:
+                cx_n = float(d["bbox"][0]) if len(d.get("bbox", ())) >= 1 else d["cx_norm"]
+                has_fk = (d.get("has_face_kpts") is True)
+                is_edge_low = (cx_n < 0.05 or cx_n > 0.95) and d["confidence"] < 0.60 and not (has_fk and f < hook_init_frames)
+                is_back_turned_low = (d.get("has_face_kpts") is False and d["confidence"] < 0.60)
+                min_init_conf = 0.30 if (has_fk and f < hook_init_frames) else (0.35 if has_fk else 0.45)
+                if d["confidence"] >= min_init_conf and not is_edge_low and not is_back_turned_low:
                     first_verified_cx = d["cx_px"]
                     break
         if first_verified_cx is not None:
@@ -288,6 +326,7 @@ def fuse_point_of_interest(spatial_events: List[Any],
     last_topic_cw_px = src_height * (9.0 / 16.0)
     last_topic_ch_px = src_height
     active_track_ids: set = set()
+    last_face_by_tid: Dict[int, Tuple[int, float]] = {}
 
     # Step 4: Compute per-frame POI with motion gating and topic grounding
     for f in range(total_frames):
@@ -312,11 +351,15 @@ def fuse_point_of_interest(spatial_events: List[Any],
             conf = d["confidence"]
             cx_norm = d["cx_norm"]
             cx_px = d["cx_px"]
+            cy_px = d.get("raw_cy_px", d["cy_px"])
             kpts = d.get("keypoints", [])
             tid = d["track_id"]
 
             if label in FACE_LABELS or label in PERSON_LABELS:
-                if conf < 0.25:
+                raw_cx_n = float(d["bbox"][0]) if len(d.get("bbox", ())) >= 1 else cx_norm
+                has_fk = (d.get("has_face_kpts") is True)
+                min_person_conf = 0.30 if (has_fk and f < hook_init_frames) else (0.35 if has_fk else 0.25)
+                if conf < min_person_conf or ((raw_cx_n < 0.05 or raw_cx_n > 0.95) and conf < 0.45 and not (has_fk and f < hook_init_frames)):
                     continue
 
                 if tid <= 0:
@@ -389,28 +432,55 @@ def fuse_point_of_interest(spatial_events: List[Any],
                     facial_motion >= 0.002
                 )
 
-                if is_static_ghost:
+                if d.get("has_face_kpts") is True:
+                    last_face_by_tid[tid] = (f, cx_px)
+                elif d.get("has_face_kpts") is False and d.get("bw_norm", 0.0) >= 0.45 and tid in last_face_by_tid:
+                    if (f - last_face_by_tid[tid][0]) <= int(fps * 1.5):
+                        cx_px = last_face_by_tid[tid][1]
+
+                is_back_turned = (
+                    label in PERSON_LABELS
+                    and label not in FACE_LABELS
+                    and d.get("has_face_kpts") is False
+                )
+                is_back_turned_low = is_back_turned and conf < 0.60
+                if is_back_turned_low:
+                    eff_weight = base_weight * 0.15
+                    other_candidates.append((cx_px, eff_weight, tid, cy_px))
+                elif is_back_turned:
+                    eff_weight = base_weight * 0.25
+                    other_candidates.append((cx_px, eff_weight, tid, cy_px))
+                elif is_static_ghost:
                     eff_weight = base_weight * 0.20
-                    other_candidates.append((cx_px, eff_weight, tid))
+                    other_candidates.append((cx_px, eff_weight, tid, cy_px))
                 elif is_active_speaker:
                     eff_weight = 0.85
-                    active_candidates.append((cx_px, eff_weight, tid))
+                    active_candidates.append((cx_px, eff_weight, tid, cy_px))
                     active_track_ids.add(tid)
                 else:
                     eff_weight = base_weight
-                    active_candidates.append((cx_px, eff_weight, tid))
+                    active_candidates.append((cx_px, eff_weight, tid, cy_px))
 
             elif label in ITEM_LABELS and conf >= 0.30:
-                other_candidates.append((cx_px, ITEM_WEIGHT, None))
+                raw_cx_n = float(d["bbox"][0]) if len(d.get("bbox", ())) >= 1 else cx_norm
+                if (raw_cx_n < 0.05 or raw_cx_n > 0.95) and conf < 0.45:
+                    continue
+                if label in CLUTTER_LABELS and d.get("action_label") != "held_product":
+                    continue
+                other_candidates.append((cx_px, ITEM_WEIGHT, None, cy_px))
 
         # ── Topic Grounding vs Speaker Reframing ──
         if is_topic_mode:
-            # 1. Locate demonstrated object or screen coordinates
+            # 1. Locate demonstrated object or screen coordinates (exclude tabletop clutter)
             item_dets = [
                 d for d in dets
-                if d["label"] in ITEM_LABELS
-                or d.get("action_label") == "held_product"
-                or d["label"] in ("held_product", "demonstration_action", "screen", "laptop", "monitor", "cell phone", "tablet")
+                if (
+                    d["label"] in ITEM_LABELS
+                    or d.get("action_label") == "held_product"
+                    or d["label"] in ("held_product", "demonstration_action", "screen", "laptop", "monitor", "cell phone", "tablet")
+                )
+                and d["label"] not in CLUTTER_LABELS
+                and not ((float(d["bbox"][0]) < 0.05 or float(d["bbox"][0]) > 0.95) and d["confidence"] < 0.45)
             ]
 
             if cur_ft_bbox is not None:
@@ -432,7 +502,7 @@ def fuse_point_of_interest(spatial_events: List[Any],
 
             # Dynamic 9:16 crop sizing
             aspect_r = 9.0 / 16.0
-            h_needed = max(tbh_px * 1.35, min(src_height * 0.75, (tbw_px / aspect_r) * 1.15), 540.0)
+            h_needed = max(tbh_px * 1.35, min(src_height * 0.75, (tbw_px / aspect_r) * 1.15), min(src_height, 540.0 * (src_height / 1080.0)))
             h_crop_px = min(h_needed, src_height)
             w_crop_px = h_crop_px * aspect_r
 
@@ -467,15 +537,31 @@ def fuse_point_of_interest(spatial_events: List[Any],
 
         else:
             # Standard speaker reframing mode
-            human_other = [(cx, w) for cx, w, _ in other_candidates if w != ITEM_WEIGHT]
-            current_human_tids = {tid for _, _, tid in other_candidates if tid is not None}
+            human_other = [(cx, w, tid, cy) for cx, w, tid, cy in other_candidates if w != ITEM_WEIGHT]
+            current_human_tids = {tid for _, _, tid, _ in other_candidates if tid is not None}
             active_speaker_dropped_out = bool(active_track_ids and not (active_track_ids & current_human_tids))
 
             # Screen / Monitor Auto-Targeting:
             # Check if a monitor, laptop, screen, or TV display is prominent in the frame
+            # Reject edge-clipped monitor/TV detections (often dark rear plastic housings) unless very high-conf or wide
+            def _is_edge_clipped_screen_det(det_obj: Dict[str, Any]) -> bool:
+                bx_c = float(det_obj["bbox"][0])
+                bw_c = float(det_obj.get("bw_norm", det_obj["bbox"][2] if len(det_obj["bbox"]) > 2 else 0.0))
+                x_min_c = bx_c - bw_c / 2.0
+                x_max_c = bx_c + bw_c / 2.0
+                return (
+                    det_obj["label"] in ("monitor", "screen", "laptop", "tv", "display")
+                    and bw_c < 0.60
+                    and det_obj["confidence"] < 0.88
+                    and (x_min_c <= 0.015 or x_max_c >= 0.985)
+                )
+
             screen_items = [
                 d for d in dets
-                if d["label"] in ("monitor", "screen", "laptop", "tv", "display") and d["confidence"] >= 0.35
+                if d["label"] in ("monitor", "screen", "laptop", "tv", "display")
+                and d["confidence"] >= 0.45
+                and not ((float(d["bbox"][0]) < 0.05 or float(d["bbox"][0]) > 0.95) and d["confidence"] < 0.60)
+                and not _is_edge_clipped_screen_det(d)
             ]
 
             # Dual-Attractor: Detect physical held items / products in speaker's hands / interactive space
@@ -488,26 +574,30 @@ def fuse_point_of_interest(spatial_events: List[Any],
                 held_items = [
                     d for d in dets
                     if (d["label"] in ITEM_LABELS or d.get("action_label") == "held_product" or d["label"] in ("laptop", "screen", "monitor", "cell phone", "keyboard", "tablet"))
+                    and d["label"] not in CLUTTER_LABELS
+                    and d["confidence"] >= 0.45
+                    and not ((float(d["bbox"][0]) < 0.05 or float(d["bbox"][0]) > 0.95) and d["confidence"] < 0.60)
                     and (d.get("action_label") == "held_product" or abs(d["cx_px"] - last_active_cx_px) / src_width <= 0.30)
                 ]
 
             cur_poi_y = src_height / 2.0
             if active_candidates:
                 # Active human detection exists: fuse active speakers (w=0.85) with discounted background humans (w*0.20)
-                all_human_candidates = [(cx, w) for cx, w, _ in active_candidates] + human_other
-                total_w = sum(w for _, w in all_human_candidates)
-                weighted_cx = sum(cx * w for cx, w in all_human_candidates) / total_w
+                all_human_candidates = [(cx, w, cy) for cx, w, _, cy in active_candidates] + [(cx, w, cy) for cx, w, _, cy in human_other]
+                total_w = sum(w for _, w, _ in all_human_candidates)
+                weighted_cx = sum(cx * w for cx, w, _ in all_human_candidates) / total_w
+                weighted_cy = sum(cy * w for _, w, cy in all_human_candidates) / total_w
                 if held_items:
                     best_held = max(held_items, key=lambda d: d.get("confidence", 0.0))
                     obj_cx = best_held["cx_px"]
-                    obj_cy = best_held["cy_px"]
-                    dual_cx = weighted_cx * 0.65 + obj_cx * 0.35
+                    dual_cx = weighted_cx * 0.85 + obj_cx * 0.15
                     poi_x[f] = dual_cx
-                    cur_poi_y = min(src_height * 0.65, max(src_height * 0.35, obj_cy * 0.50 + (src_height * 0.35) * 0.50))
+                    cur_poi_y = max(src_height * (0.5 - HEADROOM_BIAS_Y), min(src_height, weighted_cy - HEADROOM_BIAS_Y * src_height))
                     last_active_cx_px = dual_cx
                 else:
                     last_active_cx_px = weighted_cx
                     poi_x[f] = weighted_cx
+                    cur_poi_y = max(src_height * (0.5 - HEADROOM_BIAS_Y), min(src_height, weighted_cy - HEADROOM_BIAS_Y * src_height))
             elif screen_items and (not human_other or active_speaker_dropped_out):
                 # Cutaway or view shift to a monitor/screen:
                 best_screen = max(screen_items, key=lambda d: d.get("bw_norm", 0.0) * d.get("bh_norm", 0.0))
@@ -518,18 +608,20 @@ def fuse_point_of_interest(spatial_events: List[Any],
                 last_active_cx_px = screen_cx
             elif human_other and not active_speaker_dropped_out:
                 # Low gesture variance speaker present on screen
-                dominant_cx = sum(cx * w for cx, w in human_other) / sum(w for _, w in human_other)
+                total_other_w = sum(w for _, w, _, _ in human_other)
+                dominant_cx = sum(cx * w for cx, w, _, _ in human_other) / total_other_w
+                dominant_cy = sum(cy * w for _, w, _, cy in human_other) / total_other_w
                 if held_items:
                     best_held = max(held_items, key=lambda d: d.get("confidence", 0.0))
                     obj_cx = best_held["cx_px"]
-                    obj_cy = best_held["cy_px"]
-                    dual_cx = dominant_cx * 0.65 + obj_cx * 0.35
+                    dual_cx = dominant_cx * 0.85 + obj_cx * 0.15
                     poi_x[f] = dual_cx
-                    cur_poi_y = min(src_height * 0.65, max(src_height * 0.35, obj_cy * 0.50 + (src_height * 0.35) * 0.50))
+                    cur_poi_y = max(src_height * (0.5 - HEADROOM_BIAS_Y), min(src_height, dominant_cy - HEADROOM_BIAS_Y * src_height))
                     last_active_cx_px = dual_cx
                 else:
                     last_active_cx_px = dominant_cx
                     poi_x[f] = dominant_cx
+                    cur_poi_y = max(src_height * (0.5 - HEADROOM_BIAS_Y), min(src_height, dominant_cy - HEADROOM_BIAS_Y * src_height))
             elif screen_items:
                 # Fallback to detected screen if available
                 best_screen = max(screen_items, key=lambda d: d.get("bw_norm", 0.0) * d.get("bh_norm", 0.0))
@@ -629,7 +721,8 @@ def _solve_shot_osqp(poi_shot: np.ndarray,
                      max_vel: float = MAX_VELOCITY_PX,
                      lambda_v: float = LAMBDA_V,
                      lambda_a: float = LAMBDA_A,
-                     post_clamp: bool = False) -> np.ndarray:
+                     post_clamp: bool = False,
+                     deadzone_px: float = 65.0) -> np.ndarray:
     """Solves the OSQP quadratic program for a single shot.
 
     Objective:
@@ -659,9 +752,8 @@ def _solve_shot_osqp(poi_shot: np.ndarray,
     if T <= 1:
         return np.clip(poi_shot, min_x, max_x)
 
-    # ── Kinematic deadzone filtering with anchored reference to eliminate micro-jitter (< 65px tripod lock) ──
+    # ── Kinematic deadzone filtering with anchored reference to eliminate micro-jitter (scaled tripod lock) ──
     filtered_poi = np.asarray(poi_shot, dtype=np.float64).copy()
-    deadzone_px = 65.0
     anchor = filtered_poi[0]
     for t in range(1, T):
         if abs(filtered_poi[t] - anchor) < deadzone_px:
@@ -906,6 +998,30 @@ def solve_trajectory(spatial_events: List[Any],
     result_w = crop_w_arr.copy()
     result_h = crop_h_arr.copy()
 
+    scale_x = float(src_width) / SRC_WIDTH_PX
+    scale_y = float(src_height) / 1080.0
+    eff_deadzone_x = 65.0 * scale_x
+    eff_max_vel_x = max_vel * scale_x
+    eff_deadzone_y = 65.0 * scale_y
+    eff_max_vel_y = 10.0 * scale_y
+
+    for shot_start, shot_end in shots:
+        if shot_end > shot_start:
+            result_w[shot_start:shot_end] = float(np.median(crop_w_arr[shot_start:shot_end]))
+            result_h[shot_start:shot_end] = float(np.median(crop_h_arr[shot_start:shot_end]))
+
+    # Apply Hook Zoom Punch-in on first 2.5s (subtle 108% -> 100% digital push-in),
+    # unless the opening subject is near the left/right frame border where zooming in risks clipping their face.
+    zoom_frames = min(total_frames, int(round(2.5 * fps)))
+    hook_near_edge = False
+    if zoom_frames > 0:
+        edge_margin_px = 0.15 * src_width
+        hook_poi_x = poi_x[:zoom_frames]
+        if float(np.min(hook_poi_x)) < edge_margin_px or float(np.max(hook_poi_x)) > (src_width - edge_margin_px):
+            hook_near_edge = True
+    if not hook_near_edge:
+        result_w, result_h = apply_hook_zoom_punch(result_w, result_h, fps=fps, zoom_duration_s=2.5, max_zoom_pct=0.08)
+
     try:
         for shot_start, shot_end in shots:
             shot_len = shot_end - shot_start
@@ -914,41 +1030,45 @@ def solve_trajectory(spatial_events: List[Any],
 
             shot_cw = float(np.median(crop_w_arr[shot_start:shot_end]))
             shot_ch = float(np.median(crop_h_arr[shot_start:shot_end]))
-            result_w[shot_start:shot_end] = shot_cw
-            result_h[shot_start:shot_end] = shot_ch
 
-            min_x = shot_cw / 2.0
-            max_x = src_width - shot_cw / 2.0
-
-            min_y = shot_ch / 2.0
-            max_y = src_height - shot_ch / 2.0
+            min_x_shot = min(src_width / 2.0, float(np.min(result_w[shot_start:shot_end])) / 2.0)
+            max_x_shot = max(src_width / 2.0, src_width - min_x_shot)
 
             shot_poi_x = poi_x[shot_start:shot_end]
             shot_x = _solve_shot_osqp(
                 shot_poi_x,
-                min_x=min_x,
-                max_x=max_x,
-                max_vel=max_vel,
+                min_x=min_x_shot,
+                max_x=max_x_shot,
+                max_vel=eff_max_vel_x,
                 lambda_v=LAMBDA_V,
                 lambda_a=LAMBDA_A,
-                post_clamp=True
+                post_clamp=True,
+                deadzone_px=eff_deadzone_x,
             )
-            result_x[shot_start:shot_end] = shot_x
+            per_frame_min_x = np.minimum(src_width / 2.0, result_w[shot_start:shot_end] / 2.0)
+            per_frame_max_x = np.maximum(src_width / 2.0, src_width - per_frame_min_x)
+            result_x[shot_start:shot_end] = np.clip(shot_x, per_frame_min_x, per_frame_max_x)
 
-            if abs(max_y - min_y) < 1.0:
-                result_y[shot_start:shot_end] = min_y
+            min_y_shot = float(np.min(result_h[shot_start:shot_end])) / 2.0
+            max_y_shot = src_height - min_y_shot
+            if abs(max_y_shot - min_y_shot) < 1.0:
+                result_y[shot_start:shot_end] = src_height / 2.0
             else:
                 shot_poi_y = poi_y[shot_start:shot_end]
                 shot_y = _solve_shot_osqp(
                     shot_poi_y,
-                    min_x=min_y,
-                    max_x=max_y,
-                    max_vel=10.0,
+                    min_x=min_y_shot,
+                    max_x=max_y_shot,
+                    max_vel=eff_max_vel_y,
                     lambda_v=LAMBDA_V,
                     lambda_a=LAMBDA_A,
-                    post_clamp=True
+                    post_clamp=True,
+                    deadzone_px=eff_deadzone_y,
                 )
-                result_y[shot_start:shot_end] = shot_y
+                # Clamp per-frame to exact zoomed crop bounds so un-zoomed frames settle at src_height/2
+                per_frame_min_y = result_h[shot_start:shot_end] / 2.0
+                per_frame_max_y = src_height - per_frame_min_y
+                result_y[shot_start:shot_end] = np.clip(shot_y, per_frame_min_y, per_frame_max_y)
 
         logger.info(f"OSQP 2D trajectory solved: {total_frames} frames, {len(shots)} shots, "
                     f"x range [{result_x.min():.1f}, {result_x.max():.1f}] px, "
@@ -979,9 +1099,6 @@ def solve_trajectory(spatial_events: List[Any],
             fallback[:, 2] = crop_width / src_width
             fallback[:, 3] = 1.0
             return fallback.view(TrajectoryTensor)
-
-    # Apply Hook Zoom Punch-in on first 2.5s (subtle 108% -> 100% digital push-in)
-    result_w, result_h = apply_hook_zoom_punch(result_w, result_h, fps=fps, zoom_duration_s=2.5, max_zoom_pct=0.08)
 
     # Step 4: Convert absolute pixel coordinates to normalized [0, 1]
     output = np.zeros((total_frames, 4), dtype=np.float64)
